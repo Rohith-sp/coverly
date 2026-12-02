@@ -1,13 +1,16 @@
+import asyncio
 import logging
-import sqlite3
 import uuid
+from datetime import datetime
 from typing import Annotated, cast
 
 import httpx
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Path, Request
 
+import db
 import jobs
 import llm
+from auth import AuthUser, CurrentUser
 from config import get_settings
 from db import get_conn
 from pipeline import parse
@@ -19,6 +22,7 @@ from schemas import (
     Ok,
     PlanCreate,
     PlanOut,
+    PlanSummary,
     RunOut,
     TopicOut,
     TopicsUpdate,
@@ -26,29 +30,35 @@ from schemas import (
 
 log = logging.getLogger(__name__)
 router = APIRouter()
-Conn = Annotated[sqlite3.Connection, Depends(get_conn)]
+Conn = Annotated[db.Connection, Depends(get_conn)]
+PlanIdPath = Annotated[str, Path(min_length=1, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")]
 TOPIC_QUOTA_UNITS = 100  # one search.list per topic
+MAX_TOPIC_ID_LEN = 64
 
 
-def _plan_row(conn: sqlite3.Connection, plan_id: str) -> sqlite3.Row:
+def _plan_row(conn: db.Connection, plan_id: str, user: AuthUser | None) -> db.Row:
     row = conn.execute("SELECT * FROM plans WHERE id=?", (plan_id,)).fetchone()
     if row is None:
         raise HTTPException(404, "Plan not found")
-    return cast(sqlite3.Row, row)
+    if user is not None and row["user_id"] != user.user_id:
+        raise HTTPException(403, "Not authorized for this plan")
+    return row
 
 
-def _modules(conn: sqlite3.Connection, plan_id: str) -> list[ModuleOut]:
+def _modules(conn: db.Connection, plan_id: str) -> list[ModuleOut]:
     rows = conn.execute(
         "SELECT id, module, name FROM topics WHERE plan_id=? ORDER BY position", (plan_id,)
     )
-    out: dict[str, ModuleOut] = {}
+    out: list[ModuleOut] = []
     for r in rows:
-        mod = out.setdefault(r["module"], ModuleOut(name=r["module"], topics=[]))
-        mod.topics.append(TopicOut(topic_id=r["id"], name=r["name"]))
-    return list(out.values())
+        mod_name = r["module"]
+        if not out or out[-1].name != mod_name:
+            out.append(ModuleOut(name=mod_name, topics=[]))
+        out[-1].topics.append(TopicOut(topic_id=r["id"], name=r["name"]))
+    return out
 
 
-def _plan_out(conn: sqlite3.Connection, row: sqlite3.Row) -> PlanOut:
+def _plan_out(conn: db.Connection, row: db.Row) -> PlanOut:
     minutes = row["budget_minutes"]
     return PlanOut(
         plan_id=row["id"],
@@ -60,84 +70,184 @@ def _plan_out(conn: sqlite3.Connection, row: sqlite3.Row) -> PlanOut:
     )
 
 
-@router.post("/plans")
-async def create_plan(body: PlanCreate, conn: Conn) -> PlanOut:
+def _insert_plan(
+    plan_id: str,
+    user_id: str | None,
+    title: str,
+    body: PlanCreate,
+    budget: int | None,
+    modules: list[ModuleOut],
+) -> None:
+    depth = REQUIRED_DEPTH[body.level]
+    topic_rows: list[tuple[str, str, str, str, int, int]] = []
+    pos = 0
+    for m in modules:
+        for t in m.topics:
+            topic_rows.append((t.topic_id, plan_id, m.name, t.name, pos, depth))
+            pos += 1
+    conn = db.connect()
     try:
-        async with httpx.AsyncClient(timeout=jobs.HTTP_TIMEOUT) as client:
-            title, modules, _tokens = await parse.parse_plan(client, body.text)
+        conn.execute(
+            "INSERT INTO plans (id, user_id, title, raw_input, level, language, budget_minutes)"
+            " VALUES (?,?,?,?,?,?,?)",
+            (plan_id, user_id, title, body.text, body.level, body.language, budget),
+        )
+        conn.executemany(
+            "INSERT INTO topics (id, plan_id, module, name, position, required_depth)"
+            " VALUES (?,?,?,?,?,?)",
+            topic_rows,
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+@router.get("/plans")
+def list_plans(conn: Conn, user: CurrentUser) -> list[PlanSummary]:
+    base_select = (
+        "SELECT p.id, p.title, p.level, p.language, p.budget_minutes, p.created_at,"
+        " (r.plan_id IS NOT NULL) AS has_result"
+        " FROM plans p"
+        " LEFT JOIN results r ON r.plan_id = p.id"
+    )
+    if user is not None:
+        rows = conn.execute(
+            f"{base_select} WHERE p.user_id=? ORDER BY p.created_at DESC LIMIT 50",
+            (user.user_id,),
+        ).fetchall()
+    else:
+        rows = conn.execute(f"{base_select} ORDER BY p.created_at DESC LIMIT 50").fetchall()
+    out: list[PlanSummary] = []
+    for r in rows:
+        minutes = r["budget_minutes"]
+        created_raw = r["created_at"]
+        created_at = (
+            created_raw.isoformat() if isinstance(created_raw, datetime) else str(created_raw)
+        )
+        out.append(
+            PlanSummary(
+                plan_id=r["id"],
+                title=r["title"],
+                level=cast(Level, r["level"]),
+                language=cast(Language, r["language"]),
+                budget_hours=None if minutes is None else minutes / 60,
+                created_at=created_at,
+                has_result=bool(r["has_result"]),
+            )
+        )
+    return out
+
+
+@router.post("/plans")
+async def create_plan(body: PlanCreate, request: Request, user: CurrentUser) -> PlanOut:
+    raw_http = getattr(request.app.state, "http", None)
+    try:
+        if isinstance(raw_http, httpx.AsyncClient) and not raw_http.is_closed:
+            title, modules, _tokens = await parse.parse_plan(raw_http, body.text)
+        else:
+            async with httpx.AsyncClient(timeout=jobs.HTTP_TIMEOUT) as client:
+                title, modules, _tokens = await parse.parse_plan(client, body.text)
     except parse.TooManyTopicsError as exc:
         raise HTTPException(422, str(exc)) from exc
     except (llm.LLMError, httpx.HTTPError) as exc:
         log.warning("plan parse failed error=%s", type(exc).__name__)
         raise HTTPException(502, "Plan parsing failed, try again") from exc
     plan_id = uuid.uuid4().hex
+    user_id = None if user is None else user.user_id
     budget = None if body.budget_hours is None else max(1, round(body.budget_hours * 60))
-    conn.execute(
-        "INSERT INTO plans (id, title, raw_input, level, language, budget_minutes)"
-        " VALUES (?,?,?,?,?,?)",
-        (plan_id, title, body.text, body.level, body.language, budget),
+    await asyncio.to_thread(_insert_plan, plan_id, user_id, title, body, budget, modules)
+    return PlanOut(
+        plan_id=plan_id,
+        title=title,
+        level=body.level,
+        language=body.language,
+        budget_hours=None if budget is None else budget / 60,
+        modules=modules,
     )
-    depth = REQUIRED_DEPTH[body.level]
-    pos = 0
-    for m in modules:
-        for t in m.topics:
-            conn.execute(
-                "INSERT INTO topics (id, plan_id, module, name, position, required_depth)"
-                " VALUES (?,?,?,?,?,?)",
-                (t.topic_id, plan_id, m.name, t.name, pos, depth),
-            )
-            pos += 1
-    conn.commit()
-    return _plan_out(conn, _plan_row(conn, plan_id))
 
 
 @router.get("/plans/{plan_id}")
-async def get_plan(plan_id: str, conn: Conn) -> PlanOut:
-    return _plan_out(conn, _plan_row(conn, plan_id))
+def get_plan(plan_id: PlanIdPath, conn: Conn, user: CurrentUser) -> PlanOut:
+    return _plan_out(conn, _plan_row(conn, plan_id, user))
 
 
 @router.put("/plans/{plan_id}/topics")
-async def update_topics(plan_id: str, body: TopicsUpdate, conn: Conn) -> Ok:
-    plan = _plan_row(conn, plan_id)
-    if jobs.has_active_job(conn, plan_id):
-        raise HTTPException(409, "A run for this plan is in progress")
+def update_topics(plan_id: PlanIdPath, body: TopicsUpdate, conn: Conn, user: CurrentUser) -> Ok:
     total = sum(len(m.topics) for m in body.modules)
     limit = get_settings().max_topics
     if total > limit:
         raise HTTPException(422, f"{total} topics; the limit is {limit}. Trim or split the plan.")
+    db.acquire_job_lock(conn)
+    plan = _plan_row(conn, plan_id, user)
+    if jobs.has_active_job(conn, plan_id):
+        raise HTTPException(409, "A run for this plan is in progress")
     depth = REQUIRED_DEPTH[cast(Level, plan["level"])]
-    conn.execute("DELETE FROM topics WHERE plan_id=?", (plan_id,))
-    conn.execute("DELETE FROM results WHERE plan_id=?", (plan_id,))
     used: set[str] = set()
+    new_rows: list[tuple[str, str, str, int, int]] = []
     pos = 0
     for m in body.modules:
         for t in m.topics:
             tid = t.topic_id or parse.topic_id(m.name, t.name)
             base, n = tid, 2
             while tid in used:
-                tid, n = f"{base}-{n}", n + 1
+                suffix = f"-{n}"
+                tid = f"{base[: MAX_TOPIC_ID_LEN - len(suffix)]}{suffix}"
+                n += 1
             used.add(tid)
-            conn.execute(
-                "INSERT INTO topics (id, plan_id, module, name, position, required_depth)"
-                " VALUES (?,?,?,?,?,?)",
-                (tid, plan_id, m.name, t.name, pos, depth),
-            )
+            new_rows.append((tid, m.name, t.name, pos, depth))
             pos += 1
+
+    existing = conn.execute(
+        "SELECT id, module, name, position, required_depth FROM topics"
+        " WHERE plan_id=? ORDER BY position",
+        (plan_id,),
+    ).fetchall()
+    old_rows = [
+        (r["id"], r["module"], r["name"], int(r["position"]), int(r["required_depth"]))
+        for r in existing
+    ]
+    old_meta = {r["id"]: (r["module"], r["name"]) for r in existing}
+    new_meta = {tid: (mod, name) for tid, mod, name, _pos, _depth in new_rows}
+    to_delete = [tid for tid, meta in old_meta.items() if new_meta.get(tid) != meta]
+    for i in range(0, len(to_delete), 500):
+        chunk = to_delete[i : i + 500]
+        marks = ",".join("?" * len(chunk))
+        conn.execute(
+            f"DELETE FROM topics WHERE plan_id=? AND id IN ({marks})",  # noqa: S608
+            (plan_id, *chunk),
+        )
+    conn.executemany(
+        "INSERT INTO topics (id, plan_id, module, name, position, required_depth)"
+        " VALUES (?,?,?,?,?,?)"
+        " ON CONFLICT (plan_id, id) DO UPDATE SET"
+        " module=excluded.module, name=excluded.name,"
+        " position=excluded.position, required_depth=excluded.required_depth",
+        [(tid, plan_id, mod, name, p, d) for tid, mod, name, p, d in new_rows],
+    )
+    if old_rows != new_rows:
+        conn.execute("DELETE FROM results WHERE plan_id=?", (plan_id,))
     conn.commit()
     return Ok()
 
 
 @router.post("/plans/{plan_id}/run")
-async def run_plan(plan_id: str, tasks: BackgroundTasks, conn: Conn) -> RunOut:
-    _plan_row(conn, plan_id)
+def run_plan(
+    plan_id: PlanIdPath,
+    request: Request,
+    tasks: BackgroundTasks,
+    conn: Conn,
+    user: CurrentUser,
+) -> RunOut:
+    db.acquire_job_lock(conn)
+    plan = _plan_row(conn, plan_id, user)
     if jobs.has_active_job(conn, plan_id):
         raise HTTPException(409, "A run for this plan is already in progress")
     if jobs.has_active_job(conn):
         raise HTTPException(429, "Another plan is running")
-    count = conn.execute("SELECT COUNT(*) FROM topics WHERE plan_id=?", (plan_id,)).fetchone()[0]
+    misses = jobs.uncached_topic_count(conn, plan_id, cast(Language, plan["language"]))
     used = jobs.quota_used_today(conn)
     limit = get_settings().daily_quota_limit
-    if used + count * TOPIC_QUOTA_UNITS > limit:
+    if misses > 0 and used + misses * TOPIC_QUOTA_UNITS > limit:
         raise HTTPException(
             429, f"Daily YouTube quota too low: {used} of {limit} units used, try again tomorrow"
         )
@@ -146,5 +256,11 @@ async def run_plan(plan_id: str, tasks: BackgroundTasks, conn: Conn) -> RunOut:
         "INSERT INTO jobs (id, plan_id, status) VALUES (?, ?, 'queued')", (job_id, plan_id)
     )
     conn.commit()
-    tasks.add_task(jobs.run_job, job_id, plan_id)
+    raw_http = getattr(request.app.state, "http", None)
+    http_client = (
+        raw_http if isinstance(raw_http, httpx.AsyncClient) and not raw_http.is_closed else None
+    )
+    raw_tasks = getattr(request.app.state, "tasks", None)
+    tasks_set = cast(set[asyncio.Task[None]], raw_tasks) if isinstance(raw_tasks, set) else None
+    tasks.add_task(jobs.run_job, job_id, plan_id, http_client, tasks_set)
     return RunOut(job_id=job_id)

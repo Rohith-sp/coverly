@@ -37,6 +37,55 @@ class _Cand:
     covers: dict[str, Depth]  # topic_id -> max covering depth
 
 
+def _cand_sort_key(seg: Segment) -> tuple[str, int, str]:
+    """Natural sort key so `_99` sorts before `_100` on tie-breaks."""
+    if "_" in seg.id:
+        suffix = seg.id.rsplit("_", 1)[1]
+        if suffix.isdigit():
+            return (seg.video_id, int(suffix), seg.id)
+    return (seg.video_id, 0, seg.id)
+
+
+def _incremental_seconds(intervals: list[tuple[int, int]], start_s: int, end_s: int) -> int:
+    """Seconds in [start_s, end_s) not already covered by sorted disjoint `intervals`."""
+    if end_s <= start_s:
+        return 0
+    added = end_s - start_s
+    for istart, iend in intervals:
+        if iend <= start_s:
+            continue
+        if istart >= end_s:
+            break
+        overlap = min(end_s, iend) - max(start_s, istart)
+        if overlap > 0:
+            added -= overlap
+    return added
+
+
+def _add_interval(
+    intervals: list[tuple[int, int]], start_s: int, end_s: int
+) -> list[tuple[int, int]]:
+    """Insert [start_s, end_s) into sorted disjoint `intervals`, merging overlaps."""
+    if end_s <= start_s:
+        return intervals
+    merged: list[tuple[int, int]] = []
+    inserted = False
+    for istart, iend in intervals:
+        if iend < start_s:
+            merged.append((istart, iend))
+        elif end_s < istart:
+            if not inserted:
+                merged.append((start_s, end_s))
+                inserted = True
+            merged.append((istart, iend))
+        else:
+            start_s = min(start_s, istart)
+            end_s = max(end_s, iend)
+    if not inserted:
+        merged.append((start_s, end_s))
+    return merged
+
+
 def _candidates(
     topics: dict[str, Topic], segments: list[Segment], tags: list[Tag], confidence_min: float
 ) -> tuple[list[_Cand], set[str]]:
@@ -55,7 +104,7 @@ def _candidates(
                 covers[tag.segment_id][tag.topic_id] = tag.depth
     cands = [
         _Cand(seg_by_id[sid], max(seg_by_id[sid].end_s - seg_by_id[sid].start_s, 0) / 60, cov)
-        for sid, cov in sorted(covers.items())
+        for sid, cov in sorted(covers.items(), key=lambda kv: _cand_sort_key(seg_by_id[kv[0]]))
     ]
     return cands, tagged
 
@@ -71,7 +120,9 @@ def _greedy(
     picked: list[_Cand] = []
     picked_ids: set[str] = set()
     picked_videos: set[str] = set()
-    total = 0.0
+    chosen_intervals: dict[str, list[tuple[int, int]]] = defaultdict(list)
+    total_s = 0
+    budget_s = None if budget_minutes is None else budget_minutes * 60.0
     while uncovered:
         best: _Cand | None = None
         best_ratio = 0.0
@@ -81,8 +132,12 @@ def _greedy(
             new = uncovered.intersection(c.covers)
             if not new:
                 continue
-            if budget_minutes is not None and total + c.minutes > budget_minutes:
-                continue
+            if budget_s is not None:
+                delta_s = _incremental_seconds(
+                    chosen_intervals[c.seg.video_id], c.seg.start_s, c.seg.end_s
+                )
+                if total_s + delta_s > budget_s:
+                    continue
             base = c.minutes / quality.get(c.seg.video_id, DEFAULT_QUALITY)
             if beginner and any(c.covers[t] == 3 for t in new):
                 base *= BEGINNER_DEEP_MULTIPLIER
@@ -96,7 +151,12 @@ def _greedy(
         picked_ids.add(best.seg.id)
         picked_videos.add(best.seg.video_id)
         uncovered -= best.covers.keys()
-        total += best.minutes
+        if budget_s is not None:
+            vid = best.seg.video_id
+            total_s += _incremental_seconds(chosen_intervals[vid], best.seg.start_s, best.seg.end_s)
+            chosen_intervals[vid] = _add_interval(
+                chosen_intervals[vid], best.seg.start_s, best.seg.end_s
+            )
     return picked
 
 

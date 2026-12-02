@@ -1,9 +1,13 @@
+import asyncio
 import sqlite3
 from pathlib import Path
 
+import psycopg
 import pytest
 from fastapi.testclient import TestClient
 
+import db
+import jobs
 import llm
 from pipeline import parse, search, tag, transcripts
 from schemas import (
@@ -93,7 +97,7 @@ def _run(client: TestClient, plan_id: str) -> dict[str, object]:
     return job
 
 
-def test_create_and_edit_plan(client: TestClient, conn: sqlite3.Connection) -> None:
+def test_create_and_edit_plan(client: TestClient, conn: db.Connection) -> None:
     pid = _plan(client, budget_hours=2)
     plan = client.get(f"/plans/{pid}").json()
     assert plan["budget_hours"] == 2 and len(plan["modules"][0]["topics"]) == 2
@@ -166,6 +170,7 @@ def test_missing_groq_key_message(client: TestClient, monkeypatch: pytest.Monkey
     from config import get_settings
 
     monkeypatch.setenv("GROQ_API_KEY_1", "")
+    monkeypatch.setenv("GROQ_API_KEY_2", "")
     get_settings.cache_clear()
     job = _run(client, _plan(client))
     assert job["status"] == "done" and "GROQ_API_KEY" in str(job["message"])
@@ -193,9 +198,7 @@ def test_unknown_ids_404(client: TestClient) -> None:
     assert client.get("/plans/nope/result").status_code == 404
 
 
-def test_no_result_yet_404_and_duplicate_run_409(
-    client: TestClient, conn: sqlite3.Connection
-) -> None:
+def test_no_result_yet_404_and_duplicate_run_409(client: TestClient, conn: db.Connection) -> None:
     pid = _plan(client)
     assert client.get(f"/plans/{pid}/result").status_code == 404
     conn.execute("INSERT INTO jobs (id, plan_id, status) VALUES ('j', ?, 'tagging')", (pid,))
@@ -203,7 +206,7 @@ def test_no_result_yet_404_and_duplicate_run_409(
     assert client.post(f"/plans/{pid}/run").status_code == 409
 
 
-def test_failed_transcript_not_served_from_cache(conn: sqlite3.Connection) -> None:
+def test_failed_transcript_not_served_from_cache(conn: db.Connection) -> None:
     import jobs
 
     jobs._store_videos(conn, [_video("v1"), _video("v2")])
@@ -219,42 +222,49 @@ def test_sync_route_uses_shared_conn(client: TestClient) -> None:
     assert client.get("/health").status_code == 200
 
 
-def _job(conn: sqlite3.Connection, pid: str, status: str, age: str = "0 minutes") -> None:
+def _job(conn: db.Connection, pid: str, status: str, age_minutes: int = 0) -> None:
+    ts = db.utc_cutoff(conn, minutes=age_minutes)
     conn.execute(
-        "INSERT INTO jobs (id, plan_id, status, started_at) VALUES (?, ?, ?, datetime('now', ?))",
-        (f"j-{pid}-{status}-{age}", pid, status, f"-{age}"),
+        "INSERT INTO jobs (id, plan_id, status, started_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+        (f"j-{pid}-{status}-{age_minutes}", pid, status, ts, ts),
     )
     conn.commit()
 
 
-def test_edit_topics_409_while_job_active(client: TestClient, conn: sqlite3.Connection) -> None:
+def test_edit_topics_409_while_job_active(client: TestClient, conn: db.Connection) -> None:
     pid = _plan(client)
     _job(conn, pid, "tagging")
     body = {"modules": [{"name": "A", "topics": [{"name": "x"}]}]}
     assert client.put(f"/plans/{pid}/topics", json=body).status_code == 409
 
 
-def test_stale_job_reported_failed(client: TestClient, conn: sqlite3.Connection) -> None:
+def test_stale_job_reported_failed(client: TestClient, conn: db.Connection) -> None:
     pid = _plan(client)
-    _job(conn, pid, "tagging", "45 minutes")
-    r = client.get(f"/jobs/j-{pid}-tagging-45 minutes").json()
+    _job(conn, pid, "tagging", 45)
+    r = client.get(f"/jobs/j-{pid}-tagging-45").json()
     assert r["status"] == "failed" and r["message"] == "Job interrupted (server restarted?)"
     row = conn.execute("SELECT status FROM jobs").fetchone()
-    assert row["status"] == "failed"
+    assert row is not None and row["status"] == "failed"
 
 
-def test_other_plans_tags_survive_run(client: TestClient, conn: sqlite3.Connection) -> None:
+def test_other_plans_tags_survive_run(client: TestClient, conn: db.Connection) -> None:
     a, b = _plan(client), _plan(client)
     assert _run(client, a)["status"] == "done"
-    before = conn.execute("SELECT COUNT(*) FROM segment_tags WHERE plan_id=?", (a,)).fetchone()[0]
+    row_before = conn.execute(
+        "SELECT COUNT(*) AS cnt FROM segment_tags WHERE plan_id=?", (a,)
+    ).fetchone()
+    assert row_before is not None
+    before = int(row_before["cnt"])
     assert before > 0
     assert _run(client, b)["status"] == "done"
-    after = conn.execute("SELECT COUNT(*) FROM segment_tags WHERE plan_id=?", (a,)).fetchone()[0]
-    assert after == before
+    row_after = conn.execute(
+        "SELECT COUNT(*) AS cnt FROM segment_tags WHERE plan_id=?", (a,)
+    ).fetchone()
+    assert row_after is not None and int(row_after["cnt"]) == before
 
 
 def test_global_run_guard_and_daily_quota(
-    client: TestClient, conn: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
+    client: TestClient, conn: db.Connection, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     a, b = _plan(client), _plan(client)
     _job(conn, a, "searching")
@@ -298,3 +308,213 @@ def test_edit_validation_and_body_limit(client: TestClient) -> None:
         assert client.put(f"/plans/{pid}/topics", json={"modules": [mod]}).status_code == 422
     big = {"text": "x" * 120_000, "level": "deep", "language": "en"}
     assert client.post("/plans", json=big).status_code == 413
+
+
+def test_health_live_and_503_on_db_outage(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    live = client.get("/health/live")
+    assert live.status_code == 200 and live.json() == {"ok": True}
+
+    def boom(*_a: object, **_kw: object) -> db.Connection:
+        raise psycopg.OperationalError("pool exhausted")
+
+    monkeypatch.setattr(db, "connect", boom)
+    assert client.get("/health/live").json() == {"ok": True}
+    r = client.get("/health")
+    assert r.status_code == 503
+    assert r.json() == {"ok": False, "detail": "database unavailable"}
+
+
+def test_stale_job_does_not_overwrite_done_and_heartbeat_keeps_alive(
+    client: TestClient, conn: db.Connection
+) -> None:
+    pid = _plan(client)
+    _job(conn, pid, "done", 45)
+    r_done = client.get(f"/jobs/j-{pid}-done-45")
+    assert r_done.status_code == 200 and r_done.json()["status"] == "done"
+    row_done = conn.execute("SELECT status FROM jobs WHERE id=?", (f"j-{pid}-done-45",)).fetchone()
+    assert row_done is not None and row_done["status"] == "done"
+
+    old_start = db.utc_cutoff(conn, minutes=45)
+    recent_hb = db.utc_cutoff(conn, minutes=1)
+    conn.execute(
+        "INSERT INTO jobs (id, plan_id, status, started_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+        ("j-alive", pid, "fetching", old_start, recent_hb),
+    )
+    conn.commit()
+    r_alive = client.get("/jobs/j-alive")
+    assert r_alive.status_code == 200 and r_alive.json()["status"] == "fetching"
+    assert client.post(f"/plans/{pid}/run").status_code == 409
+
+
+def test_same_named_modules_preserved_in_get_plan(client: TestClient) -> None:
+    pid = _plan(client)
+    body = {
+        "modules": [
+            {"name": "Intro", "topics": [{"name": "Alpha"}]},
+            {"name": "Core", "topics": [{"name": "Beta"}]},
+            {"name": "Intro", "topics": [{"name": "Gamma"}]},
+        ]
+    }
+    assert client.put(f"/plans/{pid}/topics", json=body).status_code == 200
+    plan = client.get(f"/plans/{pid}").json()
+    assert [m["name"] for m in plan["modules"]] == ["Intro", "Core", "Intro"]
+    assert [[t["name"] for t in m["topics"]] for m in plan["modules"]] == [
+        ["Alpha"],
+        ["Beta"],
+        ["Gamma"],
+    ]
+
+
+def test_cached_rerun_not_blocked_by_daily_quota(client: TestClient, conn: db.Connection) -> None:
+    pid_cached = _plan(client, "2")
+    assert _run(client, pid_cached)["status"] == "done"
+    conn.execute(
+        "INSERT INTO jobs (id, plan_id, status, quota_units) VALUES ('q-full', ?, 'done', 10000)",
+        (pid_cached,),
+    )
+    conn.commit()
+    assert client.post(f"/plans/{pid_cached}/run").status_code == 200
+
+    pid_uncached = _plan(client, "3")
+    assert client.post(f"/plans/{pid_uncached}/run").status_code == 429
+
+
+def test_run_job_marks_failed_on_midrun_db_error(
+    client: TestClient, conn: db.Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pid = _plan(client)
+
+    def db_boom(*_a: object) -> None:
+        raise sqlite3.OperationalError("disk full")
+
+    monkeypatch.setattr(jobs, "_store_segments", db_boom)
+    job = _run(client, pid)
+    assert job["status"] == "failed" and "OperationalError" in str(job["message"])
+    row = conn.execute("SELECT finished_at FROM jobs WHERE id=?", (job["job_id"],)).fetchone()
+    assert row is not None and row["finished_at"] is not None
+    r_res = client.get(f"/plans/{pid}/result")
+    assert r_res.status_code == 404 and r_res.json()["detail"] == "No result yet"
+
+
+def test_run_job_marks_failed_on_cancelled(
+    client: TestClient, conn: db.Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pid = _plan(client)
+    conn.execute("INSERT INTO jobs (id, plan_id, status) VALUES ('j-cancel', ?, 'queued')", (pid,))
+    conn.commit()
+
+    async def slow_search(*_a: object) -> search.SearchOutcome:
+        await asyncio.sleep(10)
+        return search.SearchOutcome({}, 0, False)
+
+    monkeypatch.setattr(search, "search_topics", slow_search)
+
+    async def cancel_run() -> None:
+        tasks_set: set[asyncio.Task[None]] = set()
+        t = asyncio.create_task(jobs.run_job("j-cancel", pid, None, tasks_set))
+        await asyncio.sleep(0.05)
+        assert t in tasks_set
+        t.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await t
+        assert t not in tasks_set
+
+    asyncio.run(cancel_run())
+    crow = conn.execute(
+        "SELECT status, message, finished_at FROM jobs WHERE id='j-cancel'"
+    ).fetchone()
+    assert crow is not None
+    assert crow["status"] == "failed"
+    assert crow["message"] == "Job interrupted (server shutting down)"
+    assert crow["finished_at"] is not None
+
+
+def test_topic_id_64_char_collision_truncation(client: TestClient, conn: db.Connection) -> None:
+    pid = _plan(client)
+    long_id = "a" * 64
+    body = {
+        "modules": [
+            {
+                "name": "M",
+                "topics": [
+                    {"topic_id": long_id, "name": "One"},
+                    {"topic_id": long_id, "name": "Two"},
+                ],
+            }
+        ]
+    }
+    assert client.put(f"/plans/{pid}/topics", json=body).status_code == 200
+    rows = conn.execute(
+        "SELECT id FROM topics WHERE plan_id=? ORDER BY position", (pid,)
+    ).fetchall()
+    ids = [str(r["id"]) for r in rows]
+    assert len(ids) == 2 and len(set(ids)) == 2
+    assert all(1 <= len(i) <= 64 for i in ids)
+    assert ids == [long_id, ("a" * 62) + "-2"]
+
+
+def test_result_distinguishes_missing_plan_and_path_validation(client: TestClient) -> None:
+    assert client.get("/plans/nope/result").json()["detail"] == "Plan not found"
+    pid = _plan(client)
+    assert client.get(f"/plans/{pid}/result").json()["detail"] == "No result yet"
+    for bad in ("bad!id", "a" * 65):
+        assert client.get(f"/plans/{bad}").status_code == 422
+        assert client.get(f"/plans/{bad}/result").status_code == 422
+        assert client.post(f"/plans/{bad}/run").status_code == 422
+        assert client.get(f"/jobs/{bad}").status_code == 422
+
+
+def test_fetch_transcripts_preranks_and_falls_back(
+    conn: db.Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    v1 = _video("v1").model_copy(update={"views": 1000, "likes": 100})
+    v2 = _video("v2").model_copy(update={"views": 1000, "likes": 10})
+    v3 = _video("v3").model_copy(update={"views": 1000, "likes": 1})
+    jobs._store_videos(conn, [v1, v2, v3])
+    fetched_ids: list[str] = []
+
+    async def fake_tr(vid: str, _l: list[str], _s: object = None) -> Transcript:
+        fetched_ids.append(vid)
+        if vid == "v1":
+            return Transcript(video_id=vid, language=None, source="none", lines=[])
+        return Transcript(
+            video_id=vid,
+            language="en",
+            source="manual",
+            lines=[TranscriptLine(start_s=0, duration_s=5, text="ok")],
+        )
+
+    monkeypatch.setattr(transcripts, "fetch_transcript", fake_tr)
+    conn.execute(
+        "INSERT INTO plans (id, title, raw_input, level, language) VALUES ('p','T','r','deep','en')"
+    )
+    conn.execute("INSERT INTO jobs (id, plan_id, status) VALUES ('j','p','fetching')")
+    conn.commit()
+    run = jobs._Run("j")
+    trs = asyncio.run(
+        jobs._fetch_transcripts(
+            run, {"t0": ["v1", "v2", "v3"]}, {"v1": v1, "v2": v2, "v3": v3}, "en", 1
+        )
+    )
+    assert fetched_ids == ["v1", "v2"]
+    assert trs["v2"].source == "manual"
+
+
+def test_store_segments_cleans_stale_without_cascading_unchanged_tags(
+    client: TestClient, conn: db.Connection
+) -> None:
+    pid = _plan(client, "1")
+    jobs._store_videos(conn, [_video("v1")])
+    seg0 = Segment(id="v1_00", video_id="v1", start_s=0, end_s=60, text="a", source="window")
+    seg1 = Segment(id="v1_01", video_id="v1", start_s=60, end_s=120, text="b", source="window")
+    jobs._store_segments(conn, [seg0, seg1])
+    jobs._store_tags(conn, pid, [Tag(segment_id="v1_00", topic_id="t0", depth=2, confidence=0.9)])
+    jobs._store_segments(conn, [seg0.model_copy(update={"text": "updated"})])
+    remaining_segs = conn.execute("SELECT id, text FROM segments WHERE video_id='v1'").fetchall()
+    assert remaining_segs == [{"id": "v1_00", "text": "updated"}]
+    remaining_tags = conn.execute(
+        "SELECT segment_id FROM segment_tags WHERE plan_id=?", (pid,)
+    ).fetchall()
+    assert remaining_tags == [{"segment_id": "v1_00"}]

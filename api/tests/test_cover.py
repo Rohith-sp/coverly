@@ -192,3 +192,21 @@ def test_performance() -> None:
     res = cover(topics, segs, tags, quality, "interview", None, MIN_CONF)
     assert time.perf_counter() - start < 0.5
     assert len(res.ranges) > 0
+
+
+def test_budget_uses_incremental_duration_for_overlapping_segments() -> None:
+    # a0 covers [0, 360] (6 min), a1 covers [240, 540] (5 min, only 3 min new after overlap).
+    # Total merged is 9 min, so budget=9 fits both even though 6+5=11 > 9.
+    a0, a1 = _seg("a", 0, 0, 360), _seg("a", 1, 240, 540)
+    tags = [_tag(a0, "t0"), _tag(a0, "t1"), _tag(a1, "t2")]
+    res = _run(_topics(3), [a0, a1], tags, budget=9)
+    assert res.uncovered == []
+    assert _ranges(res) == [("a", 0, 540)]
+
+
+def test_tie_break_orders_numeric_suffix_past_100() -> None:
+    s99 = _seg("a", 99, 0, 60)
+    s100 = _seg("a", 100, 60, 120)
+    assert s99.id == "a_99" and s100.id == "a_100"
+    res = _run(_topics(1), [s100, s99], [_tag(s100, "t0"), _tag(s99, "t0")])
+    assert _ranges(res) == [("a", 0, 60)]

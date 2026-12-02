@@ -1,39 +1,62 @@
-import sqlite3
+from datetime import UTC, datetime, timedelta
 from typing import Annotated, cast
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Path
 
+import db
 import jobs
+from auth import CurrentUser
 from db import get_conn
 from schemas import JobOut, JobStatus
 
 router = APIRouter()
+JobIdPath = Annotated[str, Path(min_length=1, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")]
+
+
+def _as_utc(value: object) -> datetime | None:
+    if isinstance(value, datetime):
+        return value.astimezone(UTC) if value.tzinfo else value.replace(tzinfo=UTC)
+    if isinstance(value, str):
+        parsed = datetime.fromisoformat(value)
+        return parsed.astimezone(UTC) if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+    return None
 
 
 @router.get("/jobs/{job_id}")
-async def get_job(job_id: str, conn: Annotated[sqlite3.Connection, Depends(get_conn)]) -> JobOut:
-    r = conn.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
+def get_job(
+    job_id: JobIdPath,
+    conn: Annotated[db.Connection, Depends(get_conn)],
+    user: CurrentUser,
+) -> JobOut:
+    r = conn.execute(
+        "SELECT j.*, p.user_id FROM jobs j JOIN plans p ON p.id = j.plan_id WHERE j.id=?",
+        (job_id,),
+    ).fetchone()
     if r is None:
         raise HTTPException(404, "Job not found")
-    status, message = r["status"], r["message"]
-    stale = conn.execute(
-        "SELECT 1 FROM jobs WHERE id=? AND status NOT IN ('done','failed')"
-        " AND started_at < datetime('now', ?)",
-        (job_id, f"-{jobs.STALE_JOB_MINUTES} minutes"),
-    ).fetchone()
-    if stale is not None:
-        status, message = "failed", jobs.STALE_MESSAGE
+    if user is not None and r["user_id"] != user.user_id:
+        raise HTTPException(403, "Not authorized for this job")
+    last_seen = _as_utc(r["updated_at"]) or _as_utc(r["started_at"])
+    cutoff_dt = datetime.now(UTC) - timedelta(minutes=jobs.STALE_JOB_MINUTES)
+    if r["status"] not in ("done", "failed") and last_seen is not None and last_seen < cutoff_dt:
+        cutoff = db.utc_cutoff(conn, minutes=jobs.STALE_JOB_MINUTES)
         conn.execute(
-            "UPDATE jobs SET status=?, message=?, finished_at=CURRENT_TIMESTAMP WHERE id=?",
-            (status, message, job_id),
+            "UPDATE jobs SET status=?, message=?, updated_at=CURRENT_TIMESTAMP,"
+            " finished_at=CURRENT_TIMESTAMP"
+            " WHERE id=? AND status NOT IN ('done', 'failed')"
+            " AND COALESCE(updated_at, started_at) < ?",
+            ("failed", jobs.STALE_MESSAGE, job_id, cutoff),
         )
         conn.commit()
+        refreshed = conn.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
+        if refreshed is not None:
+            r = refreshed
     return JobOut(
         job_id=r["id"],
         plan_id=r["plan_id"],
-        status=cast(JobStatus, status),
+        status=cast(JobStatus, r["status"]),
         progress=r["progress"],
-        message=message,
+        message=r["message"],
         quota_units=r["quota_units"],
         llm_tokens=r["llm_tokens"],
     )

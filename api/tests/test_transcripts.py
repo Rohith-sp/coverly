@@ -4,6 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 import requests
+from requests.adapters import HTTPAdapter
 from youtube_transcript_api._errors import NoTranscriptFound, TranscriptsDisabled
 
 from pipeline import transcripts
@@ -39,7 +40,18 @@ def test_chapters_single_line() -> None:
 
 
 def test_chapters_non_increasing() -> None:
-    assert parse_chapters("00:00 A\n02:00 B\n01:00 C", 300) == []
+    # Trailing promo/smaller timestamp should not discard the valid monotonic prefix.
+    assert parse_chapters("00:00 A\n02:00 B\n01:00 C", 300) == [
+        (0, 120, "A"),
+        (120, 300, "B"),
+    ]
+    # Duplicate 0:00 with no monotonic pair returns [].
+    assert parse_chapters("00:00 A\n00:00 B", 300) == []
+    # Leading highlight timestamp before the real 0:00 chapter block is ignored.
+    assert parse_chapters("01:30 Clip\n00:00 A\n02:00 B\n00:30 Promo", 300) == [
+        (0, 120, "A"),
+        (120, 300, "B"),
+    ]
 
 
 _Langs = list[str]
@@ -69,10 +81,17 @@ def _no_found() -> NoTranscriptFound:
     return NoTranscriptFound("v", ["en"], None)
 
 
+VID = "validVid001"
+
+
 class _FakeApi:
     manual = False
     auto = False
     disabled = False
+    last_http_client: object = None
+
+    def __init__(self, http_client: object = None) -> None:
+        type(self).last_http_client = http_client
 
     def list(self, video_id: str) -> "_FakeApi":
         if self.disabled:
@@ -90,41 +109,49 @@ class _FakeApi:
         return _Found(True)
 
 
-def _patch(monkeypatch: pytest.MonkeyPatch, **flags: bool) -> None:
+def _patch(monkeypatch: pytest.MonkeyPatch, **flags: bool) -> type[_FakeApi]:
     api = type("Api", (_FakeApi,), flags)
     monkeypatch.setattr(transcripts, "YouTubeTranscriptApi", api)
+    return api
 
 
 @pytest.mark.anyio
 async def test_manual_preferred(monkeypatch: pytest.MonkeyPatch) -> None:
-    _patch(monkeypatch, manual=True, auto=True)
-    t = await fetch_transcript("v", ["en"], asyncio.Semaphore(1))
+    api = _patch(monkeypatch, manual=True, auto=True)
+    t = await fetch_transcript(VID, ["en"], asyncio.Semaphore(1))
     assert t.source == "manual"
     assert t.language == "en"
     assert [ln.text for ln in t.lines] == ["hello", "world."]
+    assert isinstance(api.last_http_client, requests.Session)
+    adapter = api.last_http_client.adapters["https://"]
+    assert isinstance(adapter, transcripts._TimeoutHTTPAdapter)
+    assert adapter._pool_connections == 16 and adapter._pool_maxsize == 16
 
 
 @pytest.mark.anyio
 async def test_auto_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
     _patch(monkeypatch, auto=True)
-    assert (await fetch_transcript("v", ["en"], asyncio.Semaphore(1))).source == "auto"
+    assert (await fetch_transcript(VID, ["en"], asyncio.Semaphore(1))).source == "auto"
 
 
 @pytest.mark.anyio
 async def test_none_when_no_transcript(monkeypatch: pytest.MonkeyPatch) -> None:
     _patch(monkeypatch)
-    t = await fetch_transcript("v", ["en"], asyncio.Semaphore(1))
+    t = await fetch_transcript(VID, ["en"], asyncio.Semaphore(1))
     assert (t.source, t.lines, t.language) == ("none", [], None)
 
 
 @pytest.mark.anyio
 async def test_none_when_disabled(monkeypatch: pytest.MonkeyPatch) -> None:
     _patch(monkeypatch, disabled=True)
-    assert (await fetch_transcript("v", ["en"], asyncio.Semaphore(1))).source == "none"
+    assert (await fetch_transcript(VID, ["en"], asyncio.Semaphore(1))).source == "none"
 
 
 def _raising_api(monkeypatch: pytest.MonkeyPatch, exc: Exception) -> None:
     class Api:
+        def __init__(self, http_client: object = None) -> None:
+            self.http_client = http_client
+
         def list(self, video_id: str) -> None:
             raise exc
 
@@ -139,7 +166,7 @@ async def test_none_on_request_or_unexpected_error(
     monkeypatch: pytest.MonkeyPatch, exc: Exception
 ) -> None:
     _raising_api(monkeypatch, exc)
-    assert (await fetch_transcript("v", ["en"], asyncio.Semaphore(1))).source == "none"
+    assert (await fetch_transcript(VID, ["en"], asyncio.Semaphore(1))).source == "none"
 
 
 @pytest.mark.anyio
@@ -151,5 +178,65 @@ async def test_none_on_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr(transcripts, "YouTubeTranscriptApi", SlowApi)
     monkeypatch.setattr(transcripts, "FETCH_TIMEOUT_S", 0.05)
-    t = await fetch_transcript("v", ["en"], asyncio.Semaphore(1))
+    t = await fetch_transcript(VID, ["en"], asyncio.Semaphore(1))
     assert t.source == "none"
+
+
+@pytest.mark.parametrize("bad_id", ["", "short", "../evil1234", "too_long_1234", "bad char!11"])
+@pytest.mark.anyio
+async def test_invalid_video_id_returns_none_without_fetching(
+    monkeypatch: pytest.MonkeyPatch, bad_id: str
+) -> None:
+    called = False
+
+    class BoomApi:
+        def __init__(self, http_client: object = None) -> None:
+            nonlocal called
+            called = True
+
+    monkeypatch.setattr(transcripts, "YouTubeTranscriptApi", BoomApi)
+    t = await fetch_transcript(bad_id, ["en"], asyncio.Semaphore(1))
+    assert (t.video_id, t.source, t.lines) == (bad_id, "none", [])
+    assert not called
+
+
+@pytest.mark.anyio
+async def test_runs_in_dedicated_transcript_executor(monkeypatch: pytest.MonkeyPatch) -> None:
+    import threading
+
+    seen_threads: list[str] = []
+
+    class ThreadCheckApi(_FakeApi):
+        def list(self, video_id: str) -> "_FakeApi":
+            seen_threads.append(threading.current_thread().name)
+            return super().list(video_id)
+
+    ThreadCheckApi.auto = True
+    monkeypatch.setattr(transcripts, "YouTubeTranscriptApi", ThreadCheckApi)
+    t = await fetch_transcript(VID, ["en"], asyncio.Semaphore(1))
+    assert t.source == "auto"
+    assert seen_threads and seen_threads[0].startswith("transcript")
+    assert transcripts._EXECUTOR._max_workers == 12
+
+
+def test_timeout_adapter_applies_default_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen_timeouts: list[object] = []
+
+    def fake_super_send(
+        self: HTTPAdapter,
+        request: requests.PreparedRequest,
+        stream: bool = False,
+        timeout: float | tuple[float | None, float | None] | None = None,
+        verify: bool | str = True,
+        cert: str | tuple[str, str] | None = None,
+        proxies: dict[str, str] | None = None,
+    ) -> requests.Response:
+        seen_timeouts.append(timeout)
+        return requests.Response()
+
+    monkeypatch.setattr(HTTPAdapter, "send", fake_super_send)
+    adapter = transcripts._TimeoutHTTPAdapter()
+    req = requests.Request("GET", "https://example.com").prepare()
+    adapter.send(req)
+    adapter.send(req, timeout=1.5)
+    assert seen_timeouts == [transcripts.REQUEST_TIMEOUT, 1.5]

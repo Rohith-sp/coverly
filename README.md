@@ -4,7 +4,7 @@
 
 Coverly is a study-planning tool concept: give it a syllabus and your target level, and it finds YouTube video segments that cover the topics you need to learn. Instead of watching several full courses or searching topic by topic, Coverly aims to give you an ordered plan of timestamped clips, show what each clip covers, and call out topics it could not cover.
 
-> **Project status:** This checkout currently contains the product specification and project instructions, but not the `api/` or `web/` application code. The run and deployment instructions below describe the intended implementation; the app is not runnable from this checkout yet.
+> **Project status:** **v0 is implemented, hardened, and deploy-ready** (supporting both SQLite for local dev and PostgreSQL/Supabase for hosted deployments). Add your YouTube Data API v3 key, Groq API key(s), and optional Supabase `DB_URL` in `api/.env` to run live plans.
 >
 > The product requirements document was originally drafted under the working title **MinWatch** and has since been renamed to **Coverly**.
 
@@ -123,8 +123,8 @@ The application also depends on YouTube Data API quota and a third-party LLM pro
 |---|---|
 | Web app | Next.js App Router, TypeScript (strict), Tailwind CSS |
 | API | Python 3.12, FastAPI, Uvicorn |
-| Local database | SQLite |
-| Later hosted database | PostgreSQL, with pgvector considered for topic normalization |
+| Local / test database | SQLite (default fallback) |
+| Hosted / production database | PostgreSQL (Supabase / Neon via `psycopg` + `psycopg-pool`, with PgBouncer transaction-pooler support) |
 | Background work | FastAPI background tasks initially; a queue/worker in a later phase |
 | Language model | Groq API, with model identifiers supplied through environment variables |
 | Video discovery | YouTube Data API v3 |
@@ -133,64 +133,128 @@ The application also depends on YouTube Data API quota and a third-party LLM pro
 
 The architecture separates input parsing, search, transcript retrieval, segmentation, tagging, scoring, and coverage selection. Coverage selection is intended to remain a pure, testable function. API keys and model calls stay on the server; the web app talks to the API through one typed client.
 
-## Repository status and intended layout
-
-The current checkout does not yet include these application directories. This is the intended structure described by the project specification:
+## Repository layout
 
 ```text
 api/
-  main.py
-  routes/
+  main.py               # FastAPI app, security/rate-limit/GZip/CORS middleware, lifespan
+  routes/               # plans.py, jobs.py, results.py, health.py (/health, /health/live)
   pipeline/
-    parse.py
-    search.py
-    transcripts.py
-    segment.py
-    tag.py
-    score.py
-    cover.py
-  jobs.py
-  db.py
-  llm.py
-  schemas.py
-  config.py
-  tests/
+    parse.py            # syllabus -> topic tree (Groq large)
+    search.py           # YouTube Data API v3 search + videos.list batching
+    transcripts.py      # youtube-transcript-api + chapter parsing
+    segment.py          # chapters first, ~240 s windows fallback
+    tag.py              # batched LLM tagging, closed vocabulary (Groq small)
+    score.py            # quality score q(s)
+    cover.py            # greedy set cover + prune/merge/order
+  jobs.py               # async job runner, batch persistence, heartbeats
+  db.py                 # unified SQLite & PostgreSQL/Supabase pool + schema
+  llm.py                # Groq client, per-(key, tier) rate limiters, cooldown rotation
+  schemas.py            # Pydantic contracts
+  config.py             # typed settings
+  Dockerfile
+  tests/                # 166 mocked/fixture tests
 web/
-  app/
-  components/
-  lib/api.ts
+  app/                  # /, /plans/[id]/review, /plans/[id]/run, /plans/[id]
+  components/           # NewPlanForm, ReviewEditor, ResultActions, StepIndicator, UI helpers
+  lib/api.ts            # typed API client
+  Dockerfile
+docker-compose.yml
+render.yaml
 ```
 
-## Local development (once the application is implemented)
+## Local development
 
-The exact dependencies and supported commands should be taken from `api/pyproject.toml` or `api/requirements.txt` and `web/package.json` when those files exist. The intended development services are:
+### Prerequisites
+- Python 3.12+, Node.js 22+
+- A YouTube Data API v3 key and at least one Groq API key
+- Optional for production/hosting: a Supabase PostgreSQL connection string
 
-- API: `http://localhost:8000`
-- Web app: `http://localhost:3000`
+### 1. Configure environment files
 
-Create local environment files and provide your own credentials; do not commit them:
+Copy the examples and fill in your credentials (never commit `.env` files):
+
+```bash
+cp api/.env.example api/.env
+cp web/.env.local.example web/.env.local
+```
 
 ```dotenv
 # api/.env
 YOUTUBE_API_KEY=
 GROQ_API_KEY_1=
 GROQ_API_KEY_2=
-LLM_MODEL_LARGE=
-LLM_MODEL_SMALL=
+LLM_MODEL_LARGE=openai/gpt-oss-120b
+LLM_MODEL_SMALL=openai/gpt-oss-20b
+# Use SQLite locally, or paste your Supabase Transaction/Session Pooler URI:
+# DB_URL=postgresql://postgres.<ref>:<password>@aws-0-<region>.pooler.supabase.com:6543/postgres
 DB_URL=sqlite:///./coverly.db
+# Optional Supabase Auth (JWT verification + per-user plan ownership):
+# SUPABASE_URL=https://<project-ref>.supabase.co
 MAX_TOPICS=40
 SEARCH_RESULTS_PER_TOPIC=10
 SEGMENT_WINDOW_SECONDS=240
+SEGMENT_TEXT_MAX_CHARS=1500
+TAG_VIDEOS_PER_TOPIC=5
+TAG_BATCH_SIZE=8
 TAG_CONFIDENCE_MIN=0.6
 CORS_ORIGIN=http://localhost:3000
+ALLOWED_HOSTS=*
+ENABLE_DOCS=true
+RATE_LIMIT_WRITE_RPM=30
+RATE_LIMIT_RUN_RPM=10
+DAILY_QUOTA_LIMIT=10000
 ```
 
 ```dotenv
 # web/.env.local
 NEXT_PUBLIC_API_URL=http://localhost:8000
+# Optional Supabase Auth (login, signup, email verification):
+# NEXT_PUBLIC_SUPABASE_URL=https://<project-ref>.supabase.co
+# NEXT_PUBLIC_SUPABASE_ANON_KEY=<your-anon-or-publishable-key>
 ```
 
-Do not put secrets in `NEXT_PUBLIC_*` variables. Those values are exposed to the browser. The app code and dependency manifests are not present in this checkout, so setup/run commands are intentionally omitted rather than presented as working commands.
+### 2. Run API and Web locally
+
+```bash
+# Terminal 1 — API (http://localhost:8000)
+cd api
+python3.12 -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt
+uvicorn main:app --reload --port 8000
+
+# Terminal 2 — Web (http://localhost:3000)
+cd web
+npm install
+npm run dev
+```
+
+### 3. Run checks and tests
+
+```bash
+cd api && .venv/bin/ruff check . && .venv/bin/ruff format --check . && .venv/bin/mypy --strict . && .venv/bin/pytest -W ignore
+cd web && npm run lint && npm run build
+```
+
+## Deployment (Supabase + Docker / Render + Vercel)
+
+1. **Database & Auth (Supabase):**
+   - Copy your Supabase **Transaction Pooler** (port `6543`) or **Session Pooler** (port `5432`) URI into `DB_URL`. The API automatically enables `sslmode=require`, disables `psycopg` prepared statements (`prepare_threshold=None`) for PgBouncer compatibility, and creates/migrates all tables/indexes on startup.
+   - To enable per-user login & email verification, set `SUPABASE_URL` in `api/.env` and `NEXT_PUBLIC_SUPABASE_URL` + `NEXT_PUBLIC_SUPABASE_ANON_KEY` in `web/.env.local`, and add `http://localhost:3000/auth/callback` (plus your production `/auth/callback` URL) under **Authentication → URL Configuration → Redirect URLs** in Supabase.
+2. **Backend (`api/Dockerfile` or `render.yaml`):**
+   - Run with **`--workers 1 --proxy-headers`** (required because LLM rate limiters, per-IP rate limiting, and background jobs are in-process in v0).
+   - Set `CORS_ORIGIN` to your frontend origin(s), `ALLOWED_HOSTS` to your API domain, and `ENABLE_DOCS=false`.
+   - Health probes: `/health/live` (process liveness) and `/health` (DB readiness + daily quota).
+3. **Frontend (`web/Dockerfile` or Vercel):**
+   - Set `NEXT_PUBLIC_API_URL` at **build time** (and runtime) to your public API URL.
+   - If running behind Docker/compose where SSR fetches over an internal network, also set `API_INTERNAL_URL=http://api:8000`.
+4. **Full-stack containers:**
+
+```bash
+docker compose up --build
+```
+
+Do not put secrets in `NEXT_PUBLIC_*` variables; those values are exposed to the browser.
 
 ## Limits and safety considerations
 

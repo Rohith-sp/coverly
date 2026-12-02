@@ -28,8 +28,7 @@ def llm_env(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[float]]:
     monkeypatch.setenv("LLM_MODEL_LARGE", "model-large")
     monkeypatch.setenv("LLM_MODEL_SMALL", "model-small")
     get_settings.cache_clear()
-    monkeypatch.setattr(llm, "_key_index", 0)
-    monkeypatch.setattr(llm, "_bucket", llm.TokenBucket(6000, 100))
+    llm.reset_limiters()
     sleeps: list[float] = []
 
     async def fake_sleep(seconds: float) -> None:
@@ -37,6 +36,7 @@ def llm_env(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[float]]:
 
     monkeypatch.setattr(llm, "_sleep", fake_sleep)
     yield sleeps
+    llm.reset_limiters()
     get_settings.cache_clear()
 
 
@@ -79,12 +79,51 @@ async def test_small_tier_model() -> None:
 
 
 @pytest.mark.anyio
-async def test_429_rotates_key_and_honors_retry_after(llm_env: list[float]) -> None:
+async def test_429_rotates_key_and_honors_retry_after(
+    llm_env: list[float], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # With 2 keys, 429 on key-a rotates immediately to key-b without sleeping.
     seen: list[httpx.Request] = []
     responses = [httpx.Response(429, headers={"Retry-After": "7"}), ok('{"value": 1}')]
     result, _ = await call(sequence(responses, seen))
     assert result.value == 1
     assert [r.headers["Authorization"] for r in seen] == ["Bearer key-a", "Bearer key-b"]
+    assert llm_env == []
+
+    # Subsequent calls continue using key-b while key-a is cooled down.
+    seen2: list[httpx.Request] = []
+    result2, _ = await call(sequence([ok('{"value": 2}')], seen2))
+    assert result2.value == 2
+    assert [r.headers["Authorization"] for r in seen2] == ["Bearer key-b"]
+
+    # When both keys hit 429, we sleep until the earliest unblocked key (min Retry-After).
+    llm.reset_limiters()
+    llm_env.clear()
+    seen3: list[httpx.Request] = []
+    responses3 = [
+        httpx.Response(429, headers={"Retry-After": "9"}),
+        httpx.Response(429, headers={"Retry-After": "3"}),
+        ok('{"value": 3}'),
+    ]
+    result3, _ = await call(sequence(responses3, seen3))
+    assert result3.value == 3
+    assert [r.headers["Authorization"] for r in seen3] == [
+        "Bearer key-a",
+        "Bearer key-b",
+        "Bearer key-b",
+    ]
+    assert len(llm_env) == 1 and 2.9 <= llm_env[0] <= 3.0
+
+    # With only 1 key, 429 honors Retry-After directly.
+    llm.reset_limiters()
+    llm_env.clear()
+    monkeypatch.setenv("GROQ_API_KEY_2", "")
+    get_settings.cache_clear()
+    seen4: list[httpx.Request] = []
+    responses4 = [httpx.Response(429, headers={"Retry-After": "7"}), ok('{"value": 4}')]
+    result4, _ = await call(sequence(responses4, seen4))
+    assert result4.value == 4
+    assert [r.headers["Authorization"] for r in seen4] == ["Bearer key-a", "Bearer key-a"]
     assert llm_env == [7.0]
 
 
@@ -210,3 +249,65 @@ async def test_request_error_carries_tokens() -> None:
     with pytest.raises(llm.LLMRequestError) as err:
         await call(sequence([ok("bad", 13), httpx.Response(401, text="no")], seen))
     assert err.value.status == 401 and err.value.tokens == 13
+
+
+@pytest.mark.anyio
+async def test_request_error_sanitizes_upstream_body() -> None:
+    seen: list[httpx.Request] = []
+    with pytest.raises(llm.LLMRequestError) as err:
+        await call(sequence([httpx.Response(403, text="SECRET_UPSTREAM_BODY")], seen))
+    assert err.value.status == 403
+    assert "SECRET_UPSTREAM_BODY" not in str(err.value)
+
+
+@pytest.mark.anyio
+async def test_per_key_and_tier_buckets_isolated_and_2x_throughput(llm_env: list[float]) -> None:
+    # Burst is 5 per (key, tier): 10 small calls across 2 keys fit without sleeping,
+    # and exhausting small does not throttle large.
+    def ok_handler(_: httpx.Request) -> httpx.Response:
+        return ok('{"value": 1}')
+
+    for _ in range(10):
+        await call(ok_handler, "small")
+    assert llm_env == []
+    # 11th small call hits an empty bucket on key 0 and sleeps; large still has full burst.
+    await call(ok_handler, "large")
+    assert llm_env == []
+    await call(ok_handler, "small")
+    assert len(llm_env) == 1
+
+
+@pytest.mark.anyio
+async def test_legacy_bucket_override_compatible(
+    llm_env: list[float], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(llm, "_bucket", llm.TokenBucket(60, 1))
+    await call(sequence([ok('{"value": 1}')], []), "small")
+    await call(sequence([ok('{"value": 2}')], []), "large")
+    assert len(llm_env) == 1
+
+
+@pytest.mark.anyio
+async def test_proactive_tpm_header_rotates_key_before_429(llm_env: list[float]) -> None:
+    seen: list[httpx.Request] = []
+    first = httpx.Response(
+        200,
+        headers={
+            "x-ratelimit-remaining-tokens": "500",
+            "x-ratelimit-reset-tokens": "12.5s",
+        },
+        json={"choices": [{"message": {"content": '{"value": 1}'}}], "usage": {"total_tokens": 5}},
+    )
+    second = ok('{"value": 2}')
+    third = ok('{"value": 3}')
+    handler = sequence([first, second, third], seen)
+    r1, _ = await call(handler, "small")
+    r2, _ = await call(handler, "small")
+    r3, _ = await call(handler, "small")
+    assert (r1.value, r2.value, r3.value) == (1, 2, 3)
+    assert [r.headers["Authorization"] for r in seen] == [
+        "Bearer key-a",
+        "Bearer key-b",
+        "Bearer key-b",
+    ]
+    assert llm_env == []

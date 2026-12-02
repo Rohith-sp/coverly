@@ -45,6 +45,7 @@ def test_chapter_segments_with_transcript_text() -> None:
 def test_chapters_without_transcript_use_titles() -> None:
     segs = build_segments(_video("00:00 Intro\n01:00 Tokens"), NONE, 240)
     assert [s.text for s in segs] == ["Intro", "Tokens"]
+    assert all(s.source == "metadata" for s in segs)
 
 
 def test_windows_cut_at_sentence_ends() -> None:
@@ -94,3 +95,10 @@ def test_metadata_only() -> None:
 def test_zero_duration_never_zero_length() -> None:
     s = build_segments(_video(duration=0), NONE, 240)[0]
     assert s.end_s > s.start_s
+
+
+def test_negative_start_clamped_to_zero() -> None:
+    segs = build_segments(_video(duration=10), _tr([(-3.5, 2.0, "hi.")]), 240)
+    assert len(segs) == 1
+    assert segs[0].start_s == 0
+    assert segs[0].end_s == 10

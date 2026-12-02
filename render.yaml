@@ -1,0 +1,30 @@
+services:
+  - type: web
+    name: coverly-api
+    runtime: docker
+    rootDir: api
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /health/live
+    envVars:
+      - key: YOUTUBE_API_KEY
+        sync: false
+      - key: GROQ_API_KEY_1
+        sync: false
+      - key: GROQ_API_KEY_2
+        sync: false
+      - key: LLM_MODEL_LARGE
+        value: openai/gpt-oss-120b
+      - key: LLM_MODEL_SMALL
+        value: openai/gpt-oss-20b
+      - key: DB_URL
+        sync: false
+      - key: SUPABASE_URL
+        sync: false
+      - key: CORS_ORIGIN
+        sync: false
+      - key: ALLOWED_HOSTS
+        sync: false
+      - key: ENABLE_DOCS
+        value: "false"
+      - key: DAILY_QUOTA_LIMIT
+        value: "10000"

@@ -14,7 +14,7 @@ import logging
 import random
 import re
 from dataclasses import dataclass
-from typing import Any, NamedTuple
+from typing import Any, NamedTuple, TypeGuard
 
 import httpx
 
@@ -26,7 +26,7 @@ API_BASE = "https://www.googleapis.com/youtube/v3"
 SEARCH_COST = 100
 VIDEOS_COST = 1
 VIDEOS_BATCH = 50
-CONCURRENCY = 4
+CONCURRENCY = 8
 MAX_TRIES = 3
 BACKOFF_BASE_S = 1.0  # tests set this to 0
 TIMEOUT = httpx.Timeout(20.0, connect=5.0)
@@ -79,14 +79,32 @@ def _is_quota_error(resp: httpx.Response) -> bool:
     if resp.status_code != 403:
         return False
     try:
-        errors = resp.json().get("error", {}).get("errors", [])
+        payload = resp.json()
     except ValueError:
         return False
-    return any(e.get("reason") in ("quotaExceeded", "rateLimitExceeded") for e in errors)
+    if not isinstance(payload, dict):
+        return False
+    error = payload.get("error")
+    if not isinstance(error, dict):
+        return False
+    errors = error.get("errors")
+    if not isinstance(errors, list):
+        return False
+    return any(
+        isinstance(e, dict) and e.get("reason") in ("quotaExceeded", "rateLimitExceeded")
+        for e in errors
+    )
 
 
-def _valid_id(video_id: object) -> bool:
+def _valid_id(video_id: object) -> TypeGuard[str]:
     return isinstance(video_id, str) and bool(_VIDEO_ID.match(video_id))
+
+
+def _require_api_key(api_key: str) -> str:
+    stripped = api_key.strip()
+    if not stripped:
+        raise ValueError("YOUTUBE_API_KEY is empty")
+    return stripped
 
 
 def _describe(exc: httpx.HTTPError) -> str:
@@ -111,7 +129,7 @@ async def _get(
     Adds `cost` to `meter` for every attempt that reached the server.
     """
     url = f"{API_BASE}/{path}"
-    headers = {"X-Goog-Api-Key": api_key}
+    headers = {"X-Goog-Api-Key": _require_api_key(api_key)}
     for attempt in range(1, tries + 1):
         try:
             resp = await client.get(url, params=params, headers=headers, timeout=TIMEOUT)
@@ -122,12 +140,23 @@ async def _get(
                 raise
             log.warning("youtube %s transport error try=%d: %s", path, attempt, type(exc).__name__)
         else:
-            meter.units += cost
             if _is_quota_error(resp):
                 raise QuotaExceededError(path)
+            if resp.status_code in (400, 403):
+                resp.raise_for_status()
+            meter.units += cost
             if resp.status_code != 429 and resp.status_code < 500:
                 resp.raise_for_status()
-                body: JSON = resp.json()
+                try:
+                    body = resp.json()
+                except ValueError as exc:
+                    raise httpx.DecodingError(
+                        "YouTube returned invalid JSON", request=resp.request
+                    ) from exc
+                if not isinstance(body, dict):
+                    raise httpx.DecodingError(
+                        "YouTube returned non-object JSON", request=resp.request
+                    )
                 return body
             if attempt == tries:
                 resp.raise_for_status()
@@ -148,6 +177,7 @@ async def search_topic(
 
     No caption filter, no retry. `relevanceLanguage` is omitted for "both".
     """
+    key = _require_api_key(api_key)
     params: dict[str, str | int] = {
         "part": "snippet",
         "type": "video",
@@ -157,10 +187,21 @@ async def search_topic(
     if language != "both":
         params["relevanceLanguage"] = language
     data = await _get(
-        client, "search", params, api_key, tries=1, cost=SEARCH_COST, meter=meter or _Meter()
+        client, "search", params, key, tries=1, cost=SEARCH_COST, meter=meter or _Meter()
     )
-    ids = [i.get("id", {}).get("videoId") for i in data.get("items", [])]
-    return [v for v in ids if _valid_id(v)]
+    items = data.get("items")
+    if not isinstance(items, list):
+        return []
+    ids: list[str] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        raw_id = item.get("id")
+        if isinstance(raw_id, dict):
+            vid = raw_id.get("videoId")
+            if _valid_id(vid):
+                ids.append(vid)
+    return ids
 
 
 async def search_topics(
@@ -170,7 +211,8 @@ async def search_topics(
     language: Language,
     max_results: int,
 ) -> SearchOutcome:
-    """Search every topic (concurrency 4). Stops spending quota once it is exhausted."""
+    """Search every topic (concurrency 8). Stops spending quota once it is exhausted."""
+    key = _require_api_key(api_key)
     sem = asyncio.Semaphore(CONCURRENCY)
     results: dict[str, list[str]] = {}
     meter = _Meter()
@@ -182,7 +224,7 @@ async def search_topics(
             if exhausted:
                 return
             try:
-                ids = await search_topic(client, api_key, topic, language, max_results, meter)
+                ids = await search_topic(client, key, topic, language, max_results, meter)
             except QuotaExceededError:
                 exhausted = True
                 log.error("stage=search topic=%s quota exceeded", topic.topic_id)
@@ -197,21 +239,46 @@ async def search_topics(
     return SearchOutcome(results, meter.units, exhausted)
 
 
+def _str_field(mapping: JSON, key: str) -> str:
+    val = mapping.get(key)
+    return val if isinstance(val, str) else ""
+
+
+def _int_field(mapping: JSON, key: str) -> int:
+    val = mapping.get(key)
+    if isinstance(val, bool) or val is None:
+        return 0
+    if isinstance(val, int):
+        return max(val, 0)
+    if isinstance(val, str):
+        try:
+            return max(int(val), 0)
+        except ValueError:
+            return 0
+    return 0
+
+
 def _to_video(item: JSON) -> Video | None:
-    snippet: JSON = item.get("snippet", {})
-    stats: JSON = item.get("statistics", {})
-    if not _valid_id(item.get("id")):
+    vid = item.get("id")
+    if not _valid_id(vid):
         return None
+    raw_snippet = item.get("snippet")
+    snippet: JSON = raw_snippet if isinstance(raw_snippet, dict) else {}
+    raw_stats = item.get("statistics")
+    stats: JSON = raw_stats if isinstance(raw_stats, dict) else {}
+    raw_details = item.get("contentDetails")
+    details: JSON = raw_details if isinstance(raw_details, dict) else {}
+    published = snippet.get("publishedAt")
     return Video(
-        id=item["id"],
-        title=snippet.get("title", ""),
-        channel_id=snippet.get("channelId", ""),
-        channel_title=snippet.get("channelTitle", ""),
-        duration_s=parse_duration(item.get("contentDetails", {}).get("duration", "")),
-        views=int(stats.get("viewCount") or 0),
-        likes=int(stats.get("likeCount") or 0),
-        published_at=snippet.get("publishedAt"),
-        description=snippet.get("description", ""),
+        id=vid,
+        title=_str_field(snippet, "title"),
+        channel_id=_str_field(snippet, "channelId"),
+        channel_title=_str_field(snippet, "channelTitle"),
+        duration_s=parse_duration(_str_field(details, "duration")),
+        views=_int_field(stats, "viewCount"),
+        likes=_int_field(stats, "likeCount"),
+        published_at=published if isinstance(published, str) else None,
+        description=_str_field(snippet, "description"),
     )
 
 
@@ -219,21 +286,24 @@ async def _fetch_videos_batch(
     client: httpx.AsyncClient, api_key: str, ids: list[str], meter: _Meter
 ) -> list[Video]:
     """One `videos.list` call (1 unit) for up to 50 ids. Unknown/deleted ids are omitted."""
+    key = _require_api_key(api_key)
     params: dict[str, str | int] = {
         "part": "snippet,contentDetails,statistics",
         "id": ",".join(ids),
         "maxResults": VIDEOS_BATCH,
     }
-    data = await _get(
-        client, "videos", params, api_key, tries=MAX_TRIES, cost=VIDEOS_COST, meter=meter
-    )
-    return [v for v in (_to_video(i) for i in data.get("items", [])) if v is not None]
+    data = await _get(client, "videos", params, key, tries=MAX_TRIES, cost=VIDEOS_COST, meter=meter)
+    items = data.get("items")
+    if not isinstance(items, list):
+        return []
+    return [v for item in items if isinstance(item, dict) and (v := _to_video(item)) is not None]
 
 
 async def fetch_videos(
     client: httpx.AsyncClient, api_key: str, video_ids: list[str]
 ) -> VideosOutcome:
-    """Metadata for valid ids (deduped, order kept), batched by 50, concurrency 4."""
+    """Metadata for valid ids (deduped, order kept), batched by 50, concurrency 8."""
+    key = _require_api_key(api_key)
     unique = [v for v in dict.fromkeys(video_ids) if _valid_id(v)]
     chunks = [unique[i : i + VIDEOS_BATCH] for i in range(0, len(unique), VIDEOS_BATCH)]
     sem = asyncio.Semaphore(CONCURRENCY)
@@ -247,7 +317,7 @@ async def fetch_videos(
             if exhausted:
                 return
             try:
-                out[idx] = await _fetch_videos_batch(client, api_key, chunk, meter)
+                out[idx] = await _fetch_videos_batch(client, key, chunk, meter)
             except QuotaExceededError:
                 exhausted = True
                 log.error("stage=metadata batch=%d quota exceeded", idx)

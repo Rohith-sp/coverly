@@ -235,7 +235,7 @@ async def test_fetch_videos_batch_error_isolated() -> None:
     async with _client(handler) as c:
         out = await search.fetch_videos(c, "K", ids)
     assert [v.id for v in out.videos] == ["vidFull0001", "vidNoStat01"]
-    assert out.quota_units == 2
+    assert out.quota_units == 1  # 400 batch is not metered
 
 
 @pytest.mark.anyio
@@ -269,8 +269,8 @@ async def test_quota_exceeded_partial_outcome() -> None:
     async with _client(_quota) as c:
         s = await search.search_topics(c, "K", [_topic(0)], "en", 10)
         v = await search.fetch_videos(c, "K", [VID])
-    assert s.quota_exceeded and s.quota_units == 100 and s.video_ids == {}
-    assert v.quota_exceeded and v.videos == [] and v.quota_units == 1
+    assert s.quota_exceeded and s.quota_units == 0 and s.video_ids == {}
+    assert v.quota_exceeded and v.videos == [] and v.quota_units == 0
 
 
 @pytest.mark.anyio
@@ -281,3 +281,55 @@ async def test_other_403_is_not_quota() -> None:
     async with _client(handler) as c:
         with pytest.raises(httpx.HTTPStatusError):
             await search.search_topic(c, "K", _topic(), "en", 10)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("bad_key", ["", "   "])
+async def test_empty_api_key_fails_fast_without_http(bad_key: str) -> None:
+    called = False
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        nonlocal called
+        called = True
+        return httpx.Response(200, json={})
+
+    async with _client(handler) as c:
+        with pytest.raises(ValueError):
+            await search.search_topics(c, bad_key, [_topic()], "en", 10)
+        with pytest.raises(ValueError):
+            await search.fetch_videos(c, bad_key, [VID])
+    assert not called
+
+
+@pytest.mark.anyio
+async def test_400_key_invalid_does_not_add_quota() -> None:
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(400, json={"error": {"errors": [{"reason": "keyInvalid"}]}})
+
+    async with _client(handler) as c:
+        s = await search.search_topics(c, "K", [_topic(0)], "en", 10)
+        v = await search.fetch_videos(c, "K", [VID])
+    assert s.quota_units == 0 and s.video_ids == {} and not s.quota_exceeded
+    assert v.quota_units == 0 and v.videos == [] and not v.quota_exceeded
+
+
+@pytest.mark.anyio
+async def test_malformed_json_and_non_dict_ids_handled_safely() -> None:
+    def bad_json(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, text="<html>not json</html>")
+
+    async with _client(bad_json) as c:
+        s = await search.search_topics(c, "K", [_topic(0)], "en", 10)
+        v = await search.fetch_videos(c, "K", [VID])
+    assert s.video_ids == {} and v.videos == []
+
+    def weird_items(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={"items": ["str-item", {"id": "not-a-dict"}, {"id": {"videoId": VID}}]},
+        )
+
+    async with _client(weird_items) as c:
+        out = await search.search_topics(c, "K", [_topic(0)], "en", 10)
+    assert out.video_ids == {"t0": [VID]}
+    assert search.CONCURRENCY == 8

@@ -1,26 +1,41 @@
 import json
-import sqlite3
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Path
 from pydantic import TypeAdapter
 
+import db
+from auth import CurrentUser
 from db import get_conn
 from schemas import Coverage, ResultItem, ResultOut, UncoveredTopic
 
 router = APIRouter()
+PlanIdPath = Annotated[str, Path(min_length=1, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")]
 _ITEMS = TypeAdapter(list[ResultItem])
 _UNCOVERED = TypeAdapter(list[UncoveredTopic])
 
 
 @router.get("/plans/{plan_id}/result")
-async def get_result(
-    plan_id: str, conn: Annotated[sqlite3.Connection, Depends(get_conn)]
+def get_result(
+    plan_id: PlanIdPath,
+    conn: Annotated[db.Connection, Depends(get_conn)],
+    user: CurrentUser,
 ) -> ResultOut:
-    r = conn.execute("SELECT * FROM results WHERE plan_id=?", (plan_id,)).fetchone()
+    r = conn.execute(
+        "SELECT p.id AS plan_exists, p.user_id, r.items_json, r.uncovered_json, r.total_minutes,"
+        " (SELECT COUNT(*) FROM topics t WHERE t.plan_id = p.id) AS total_topics"
+        " FROM plans p"
+        " LEFT JOIN results r ON r.plan_id = p.id"
+        " WHERE p.id = ?",
+        (plan_id,),
+    ).fetchone()
     if r is None:
+        raise HTTPException(404, "Plan not found")
+    if user is not None and r["user_id"] != user.user_id:
+        raise HTTPException(403, "Not authorized for this plan")
+    if r["items_json"] is None:
         raise HTTPException(404, "No result yet")
-    total = conn.execute("SELECT COUNT(*) FROM topics WHERE plan_id=?", (plan_id,)).fetchone()[0]
+    total = int(r["total_topics"])
     uncovered = _UNCOVERED.validate_python(json.loads(r["uncovered_json"]))
     return ResultOut(
         items=_ITEMS.validate_python(json.loads(r["items_json"])),

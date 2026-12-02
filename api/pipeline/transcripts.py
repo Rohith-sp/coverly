@@ -6,11 +6,13 @@ swapped. Fallback: manual captions -> auto captions -> `source="none"`. Each fet
 """
 
 import asyncio
-import itertools
 import logging
 import re
+import threading
+from concurrent.futures import ThreadPoolExecutor
 
 import requests
+from requests.adapters import HTTPAdapter
 from youtube_transcript_api import YouTubeTranscriptApi
 from youtube_transcript_api._errors import CouldNotRetrieveTranscript, NoTranscriptFound
 
@@ -20,10 +22,57 @@ log = logging.getLogger(__name__)
 
 CONCURRENCY = 8
 FETCH_TIMEOUT_S = 30.0
+CONNECT_TIMEOUT_S = 5.0
+READ_TIMEOUT_S = 20.0
+REQUEST_TIMEOUT: tuple[float, float] = (CONNECT_TIMEOUT_S, READ_TIMEOUT_S)
+POOL_SIZE = 16
+EXECUTOR_WORKERS = 12
 
+_VIDEO_ID = re.compile(r"^[A-Za-z0-9_-]{11}$")
 _CHAPTER = re.compile(
     r"^\s*(?:[-*•]\s*)?\(?((?:\d{1,2}:)?\d{1,2}:\d{2})\)?\s*[-\u2013\u2014:|]?\s*(\S.*?)\s*$"
 )
+_thread_local = threading.local()
+_EXECUTOR = ThreadPoolExecutor(max_workers=EXECUTOR_WORKERS, thread_name_prefix="transcript")
+
+
+class _TimeoutHTTPAdapter(HTTPAdapter):
+    """HTTPAdapter that enforces a default (connect, read) timeout when none is given."""
+
+    def __init__(
+        self,
+        timeout: tuple[float, float] = REQUEST_TIMEOUT,
+        pool_connections: int = POOL_SIZE,
+        pool_maxsize: int = POOL_SIZE,
+    ) -> None:
+        self._timeout = timeout
+        super().__init__(pool_connections=pool_connections, pool_maxsize=pool_maxsize)
+
+    def send(
+        self,
+        request: requests.PreparedRequest,
+        stream: bool = False,
+        timeout: float | tuple[float | None, float | None] | None = None,
+        verify: bool | str = True,
+        cert: str | tuple[str, str] | None = None,
+        proxies: dict[str, str] | None = None,
+    ) -> requests.Response:
+        effective = self._timeout if timeout is None else timeout
+        return super().send(
+            request, stream=stream, timeout=effective, verify=verify, cert=cert, proxies=proxies
+        )
+
+
+def _get_session() -> requests.Session:
+    """Return a thread-local Session with bounded connection pool and default timeouts."""
+    session = getattr(_thread_local, "session", None)
+    if not isinstance(session, requests.Session):
+        session = requests.Session()
+        adapter = _TimeoutHTTPAdapter()
+        session.mount("https://", adapter)
+        session.mount("http://", adapter)
+        _thread_local.session = session
+    return session
 
 
 def languages_for(language: Language) -> list[str]:
@@ -35,8 +84,10 @@ def _empty(video_id: str) -> Transcript:
 
 
 def _fetch_sync(video_id: str, languages: list[str]) -> Transcript:
+    if not _VIDEO_ID.match(video_id):
+        return _empty(video_id)
     try:
-        listing = YouTubeTranscriptApi().list(video_id)
+        listing = YouTubeTranscriptApi(http_client=_get_session()).list(video_id)
         try:
             found = listing.find_manually_created_transcript(languages)
         except NoTranscriptFound:
@@ -65,10 +116,14 @@ async def fetch_transcript(
     video_id: str, languages: list[str], sem: asyncio.Semaphore
 ) -> Transcript:
     """Never raises for missing/blocked/slow transcripts; returns `source="none"` instead."""
+    if not _VIDEO_ID.match(video_id):
+        return _empty(video_id)
     async with sem:
+        loop = asyncio.get_running_loop()
         try:
             return await asyncio.wait_for(
-                asyncio.to_thread(_fetch_sync, video_id, languages), FETCH_TIMEOUT_S
+                loop.run_in_executor(_EXECUTOR, _fetch_sync, video_id, languages),
+                FETCH_TIMEOUT_S,
             )
         except TimeoutError:
             log.warning("stage=transcript video_id=%s timeout s=%.0f", video_id, FETCH_TIMEOUT_S)
@@ -83,16 +138,29 @@ def _to_seconds(stamp: str) -> int:
 
 
 def parse_chapters(description: str, duration_s: int) -> list[tuple[int, int, str]]:
-    """Chapters as (start_s, end_s, title). Needs >=2 entries, the first at 0, increasing starts."""
-    starts: list[tuple[int, str]] = []
+    """Chapters as (start_s, end_s, title).
+
+    Extracts the first valid monotonically increasing block starting at 0:00 (>=2 entries),
+    ignoring trailing or preceding non-chapter timestamps (e.g. promo links).
+    """
+    raw: list[tuple[int, str]] = []
     for line in description.splitlines():
         m = _CHAPTER.match(line)
         if m:
-            starts.append((_to_seconds(m.group(1)), m.group(2)))
-    starts = [c for c in starts if c[0] < duration_s]
-    if len(starts) < 2 or starts[0][0] != 0:
-        return []
-    if any(a[0] >= b[0] for a, b in itertools.pairwise(starts)):
+            raw.append((_to_seconds(m.group(1)), m.group(2)))
+    starts: list[tuple[int, str]] = []
+    for i, (sec, title) in enumerate(raw):
+        if sec != 0 or sec >= duration_s:
+            continue
+        block: list[tuple[int, str]] = [(sec, title)]
+        for nxt_sec, nxt_title in raw[i + 1 :]:
+            if nxt_sec <= block[-1][0] or nxt_sec >= duration_s:
+                break
+            block.append((nxt_sec, nxt_title))
+        if len(block) >= 2:
+            starts = block
+            break
+    if not starts:
         return []
     ends = [s for s, _ in starts[1:]] + [duration_s]
     return [(s, e, t) for (s, t), e in zip(starts, ends, strict=True)]

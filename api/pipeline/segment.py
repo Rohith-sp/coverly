@@ -12,11 +12,12 @@ SENTENCE_END = (".", "?", "!")
 def _seg(
     video_id: str, idx: int, start: int, end: int, text: str, source: SegmentSource
 ) -> Segment:
+    clamped_start = max(start, 0)
     return Segment(
         id=f"{video_id}_{idx:02d}",
         video_id=video_id,
-        start_s=start,
-        end_s=max(end, start + 1),
+        start_s=clamped_start,
+        end_s=max(end, clamped_start + 1),
         text=text,
         source=source,
     )
@@ -33,9 +34,15 @@ def _cut(lines: list[TranscriptLine], a: int, window_s: int) -> int:
     last = lines[-1]
     if last.start_s + last.duration_s - wstart <= 1.4 * window_s:
         return n
-    cands = [
-        j for j in range(a + 1, n) if 0.6 * window_s <= lines[j].start_s - wstart <= 1.4 * window_s
-    ]
+    min_offset = 0.6 * window_s
+    max_offset = 1.4 * window_s
+    cands: list[int] = []
+    for j in range(a + 1, n):
+        offset = lines[j].start_s - wstart
+        if offset > max_offset:
+            break
+        if offset >= min_offset:
+            cands.append(j)
     if not cands:
         cands = list(range(a + 1, n))
         if not cands:
@@ -55,18 +62,21 @@ def build_segments(video: Video, transcript: Transcript, window_s: int) -> list[
     lines = transcript.lines
     chapters = parse_chapters(video.description, video.duration_s)
     if chapters:
+        chapter_source: SegmentSource = (
+            "metadata" if transcript.source == "none" or not lines else "chapter"
+        )
         out: list[Segment] = []
         for i, (s, e, title) in enumerate(chapters):
             inside = [ln for ln in lines if s <= ln.start_s < e]
             text = f"{title}\n{_join(inside)}".strip()
-            out.append(_seg(vid, i, s, e, text, "chapter"))
+            out.append(_seg(vid, i, s, e, text, chapter_source))
         return out
     if lines:
         segs: list[Segment] = []
         a = 0
         while a < len(lines):
             b = _cut(lines, a, window_s)
-            start = int(lines[a].start_s)
+            start = max(int(lines[a].start_s), 0)
             if b < len(lines):
                 end = round(lines[b].start_s)
             else:

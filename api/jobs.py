@@ -1,6 +1,6 @@
 """Job runner: search -> fetch -> tag -> optimize -> save result (PRD §6, PLAN §3).
 
-All DB writes for a run happen here. Stage logic lives in `pipeline/*`.
+All DB writes for a run happen here via short-lived connections. Stage logic lives in `pipeline/*`.
 """
 
 import asyncio
@@ -8,9 +8,12 @@ import json
 import logging
 import sqlite3
 import time
+from collections.abc import Callable
+from datetime import datetime
 from typing import cast
 
 import httpx
+import psycopg
 from pydantic import TypeAdapter
 
 import db
@@ -36,9 +39,12 @@ from schemas import (
 log = logging.getLogger(__name__)
 
 HTTP_TIMEOUT = httpx.Timeout(20.0, connect=5.0)
-SEARCH_TTL = "-7 days"
-STALE_JOB_MINUTES = 30  # a job with no end older than this is treated as dead (process crashed)
+SEARCH_TTL_DAYS = 7
+STALE_JOB_MINUTES = 30  # a job idle longer than this is treated as dead (process crashed)
 STALE_MESSAGE = "Job interrupted (server restarted?)"
+_TRANSCRIPT_BATCH_SIZE = 25
+_PROGRESS_THROTTLE_S = 1.5
+_PROGRESS_THROTTLE_PCT = 5
 _LINES = TypeAdapter(list[TranscriptLine])
 _IDS = TypeAdapter(list[str])
 _VIDEO_COLS = (
@@ -47,45 +53,122 @@ _VIDEO_COLS = (
 )
 
 
-def has_active_job(conn: sqlite3.Connection, plan_id: str | None = None) -> bool:
+def _with_conn[T](fn: Callable[[db.Connection], T]) -> T:
+    conn = db.connect()
+    try:
+        return fn(conn)
+    finally:
+        conn.close()
+
+
+def has_active_job(conn: db.Connection, plan_id: str | None = None) -> bool:
     """True if a non-stale unfinished job exists (for one plan, or any plan if None)."""
-    row = conn.execute(
-        "SELECT 1 FROM jobs WHERE status NOT IN ('done','failed')"
-        " AND started_at >= datetime('now', ?) AND (? IS NULL OR plan_id = ?)",
-        (f"-{STALE_JOB_MINUTES} minutes", plan_id, plan_id),
-    ).fetchone()
+    cutoff = db.utc_cutoff(conn, minutes=STALE_JOB_MINUTES)
+    if plan_id is None:
+        row = conn.execute(
+            "SELECT 1 FROM jobs WHERE status NOT IN ('done','failed') AND updated_at >= ?",
+            (cutoff,),
+        ).fetchone()
+    else:
+        row = conn.execute(
+            "SELECT 1 FROM jobs WHERE status NOT IN ('done','failed')"
+            " AND updated_at >= ? AND plan_id = ?",
+            (cutoff, plan_id),
+        ).fetchone()
     return row is not None
 
 
-def quota_used_today(conn: sqlite3.Connection) -> int:
-    """YouTube quota units spent by today's jobs."""
+def quota_used_today(conn: db.Connection) -> int:
+    """YouTube quota units spent by today's jobs (UTC)."""
+    today = db.utc_today_start(conn)
     row = conn.execute(
-        "SELECT COALESCE(SUM(quota_units), 0) FROM jobs WHERE date(started_at) = date('now')"
+        "SELECT COALESCE(SUM(quota_units), 0) AS total FROM jobs WHERE started_at >= ?",
+        (today,),
     ).fetchone()
-    return int(row[0])
+    return 0 if row is None else int(row["total"])
+
+
+def uncached_topic_count(conn: db.Connection, plan_id: str, language: Language) -> int:
+    """Count plan topics that will miss `search_cache` for `language`."""
+    topics = _load_topics(conn, plan_id)
+    _, misses = _cached_search(conn, topics, language)
+    return len(misses)
+
+
+def _db_update_job(
+    job_id: str,
+    status: str,
+    progress: int,
+    message: str,
+    quota: int,
+    tokens: int,
+) -> None:
+    def _op(conn: db.Connection) -> None:
+        conn.execute(
+            "UPDATE jobs SET status=?, progress=?, message=?, quota_units=?, llm_tokens=?,"
+            " updated_at=CURRENT_TIMESTAMP WHERE id=?",
+            (status, progress, message, quota, tokens, job_id),
+        )
+        conn.commit()
+
+    _with_conn(_op)
+
+
+def _mark_job_failed(job_id: str, progress: int, message: str, quota: int, tokens: int) -> None:
+    def _op(conn: db.Connection) -> None:
+        conn.execute(
+            "UPDATE jobs SET status='failed', progress=?, message=?, quota_units=?, llm_tokens=?,"
+            " updated_at=CURRENT_TIMESTAMP, finished_at=CURRENT_TIMESTAMP WHERE id=?",
+            (progress, message, quota, tokens, job_id),
+        )
+        conn.commit()
+
+    try:
+        _with_conn(_op)
+    except (sqlite3.Error, psycopg.Error, OSError) as exc:
+        log.warning("job_id=%s failed to persist failure status error=%s", job_id, _err(exc))
 
 
 class _Run:
-    """Mutable job state; every change is written to the `jobs` row."""
+    """Mutable job state; updates are persisted via short-lived connections."""
 
-    def __init__(self, conn: sqlite3.Connection, job_id: str) -> None:
-        self.conn = conn
+    def __init__(self, job_id: str) -> None:
         self.job_id = job_id
         self.quota = 0
         self.tokens = 0
         self.progress = 0
         self.message = ""
         self._t0 = time.monotonic()
+        self._last_write_t = 0.0
+        self._last_write_pct = -1
+        self._lock = asyncio.Lock()
 
-    def update(self, status: str, progress: int | None = None, message: str | None = None) -> None:
+    async def update(
+        self, status: str, progress: int | None = None, message: str | None = None
+    ) -> None:
         self.progress = self.progress if progress is None else progress
         self.message = self.message if message is None else message
-        self.conn.execute(
-            "UPDATE jobs SET status=?, progress=?, message=?, quota_units=?, llm_tokens=?"
-            " WHERE id=?",
-            (status, self.progress, self.message, self.quota, self.tokens, self.job_id),
-        )
-        self.conn.commit()
+        self._last_write_t = time.monotonic()
+        self._last_write_pct = self.progress
+        async with self._lock:
+            await asyncio.to_thread(
+                _db_update_job,
+                self.job_id,
+                status,
+                self.progress,
+                self.message,
+                self.quota,
+                self.tokens,
+            )
+
+    async def update_throttled(self, status: str, progress: int, message: str) -> None:
+        now = time.monotonic()
+        if (
+            self._last_write_pct < 0
+            or now - self._last_write_t >= _PROGRESS_THROTTLE_S
+            or abs(progress - self._last_write_pct) >= _PROGRESS_THROTTLE_PCT
+        ):
+            await self.update(status, progress, message)
 
     def stage_done(self, stage: str) -> None:
         now = time.monotonic()
@@ -106,7 +189,7 @@ def _err(exc: Exception) -> str:
     return type(exc).__name__ if status is None else f"{type(exc).__name__} {status}"
 
 
-def _load_topics(conn: sqlite3.Connection, plan_id: str) -> list[Topic]:
+def _load_topics(conn: db.Connection, plan_id: str) -> list[Topic]:
     rows = conn.execute(
         "SELECT id, module, name, position, required_depth FROM topics"
         " WHERE plan_id=? ORDER BY position",
@@ -126,14 +209,19 @@ def _load_topics(conn: sqlite3.Connection, plan_id: str) -> list[Topic]:
     ]
 
 
-def _row_video(r: sqlite3.Row) -> Video:
-    return Video.model_validate({**dict(r), "has_transcript": bool(r["has_transcript"])})
+def _row_video(r: db.Row) -> Video:
+    pub = r["published_at"]
+    published_at = pub.isoformat() if isinstance(pub, datetime) else pub
+    return Video.model_validate(
+        {**r, "published_at": published_at, "has_transcript": bool(r["has_transcript"])}
+    )
 
 
-def _load_videos(conn: sqlite3.Connection, ids: list[str]) -> dict[str, Video]:
+def _load_videos(conn: db.Connection, ids: list[str]) -> dict[str, Video]:
     out: dict[str, Video] = {}
-    for i in range(0, len(ids), 500):
-        chunk = ids[i : i + 500]
+    unique = list(dict.fromkeys(ids))
+    for i in range(0, len(unique), 500):
+        chunk = unique[i : i + 500]
         marks = ",".join("?" * len(chunk))
         rows = conn.execute(f"SELECT {_VIDEO_COLS} FROM videos WHERE id IN ({marks})", chunk)  # noqa: S608
         out.update({r["id"]: _row_video(r) for r in rows})
@@ -141,39 +229,62 @@ def _load_videos(conn: sqlite3.Connection, ids: list[str]) -> dict[str, Video]:
 
 
 def _cached_search(
-    conn: sqlite3.Connection, topics: list[Topic], language: Language
+    conn: db.Connection, topics: list[Topic], language: Language
 ) -> tuple[dict[str, list[str]], list[Topic]]:
     """Split topics into (cached ids by topic, topics still to search)."""
+    if not topics:
+        return {}, []
+    queries_by_tid = {t.topic_id: search.build_query(t, language) for t in topics}
+    unique_queries = list(dict.fromkeys(queries_by_tid.values()))
+    cutoff = db.utc_cutoff(conn, days=SEARCH_TTL_DAYS)
+    cached: dict[str, list[str]] = {}
+    for i in range(0, len(unique_queries), 500):
+        chunk = unique_queries[i : i + 500]
+        marks = ",".join("?" * len(chunk))
+        rows = conn.execute(
+            f"SELECT query, video_ids FROM search_cache"  # noqa: S608
+            f" WHERE language=? AND cached_at >= ? AND query IN ({marks})",
+            (language, cutoff, *chunk),
+        ).fetchall()
+        for row in rows:
+            cached[row["query"]] = _IDS.validate_json(row["video_ids"])
     hits: dict[str, list[str]] = {}
     misses: list[Topic] = []
     for t in topics:
-        row = conn.execute(
-            "SELECT video_ids FROM search_cache WHERE query=? AND language=?"
-            " AND cached_at >= datetime('now', ?)",
-            (search.build_query(t, language), language, SEARCH_TTL),
-        ).fetchone()
-        if row is None:
-            misses.append(t)
+        q = queries_by_tid[t.topic_id]
+        if q in cached:
+            hits[t.topic_id] = cached[q]
         else:
-            hits[t.topic_id] = _IDS.validate_json(row["video_ids"])
+            misses.append(t)
     return hits, misses
 
 
 def _store_search(
-    conn: sqlite3.Connection, topics: list[Topic], ids: dict[str, list[str]], language: Language
+    conn: db.Connection, topics: list[Topic], ids: dict[str, list[str]], language: Language
 ) -> None:
-    for t in topics:
-        if t.topic_id in ids:
-            conn.execute(
-                "INSERT OR REPLACE INTO search_cache (query, language, video_ids) VALUES (?, ?, ?)",
-                (search.build_query(t, language), language, json.dumps(ids[t.topic_id])),
-            )
+    by_query = {
+        search.build_query(t, language): json.dumps(ids[t.topic_id])
+        for t in topics
+        if t.topic_id in ids
+    }
+    if not by_query:
+        return
+    conn.executemany(
+        "INSERT INTO search_cache (query, language, video_ids, cached_at)"
+        " VALUES (?, ?, ?, CURRENT_TIMESTAMP)"
+        " ON CONFLICT (query, language) DO UPDATE SET"
+        " video_ids=excluded.video_ids, cached_at=CURRENT_TIMESTAMP",
+        [(q, language, payload) for q, payload in by_query.items()],
+    )
     conn.commit()
 
 
-def _store_videos(conn: sqlite3.Connection, videos: list[Video]) -> None:
+def _store_videos(conn: db.Connection, videos: list[Video]) -> None:
+    if not videos:
+        return
     conn.executemany(
-        f"INSERT OR IGNORE INTO videos ({_VIDEO_COLS}) VALUES (?,?,?,?,?,?,?,?,?,?)",  # noqa: S608
+        f"INSERT INTO videos ({_VIDEO_COLS}) VALUES (?,?,?,?,?,?,?,?,?,?)"  # noqa: S608
+        " ON CONFLICT (id) DO NOTHING",
         [
             (
                 v.id,
@@ -183,7 +294,7 @@ def _store_videos(conn: sqlite3.Connection, videos: list[Video]) -> None:
                 v.duration_s,
                 v.views,
                 v.likes,
-                v.published_at,
+                v.published_at or None,
                 v.description,
                 int(v.has_transcript),
             )
@@ -193,15 +304,19 @@ def _store_videos(conn: sqlite3.Connection, videos: list[Video]) -> None:
     conn.commit()
 
 
-def _load_transcripts(conn: sqlite3.Connection, ids: list[str]) -> dict[str, Transcript]:
+def _load_transcripts(conn: db.Connection, ids: list[str]) -> dict[str, Transcript]:
     out: dict[str, Transcript] = {}
-    for vid in ids:
-        r = conn.execute(
-            "SELECT language, source, text_json FROM transcripts"
-            " WHERE video_id=? AND source != 'none'",  # failed fetches are retried next run
-            (vid,),
-        ).fetchone()
-        if r is not None:
+    unique = list(dict.fromkeys(ids))
+    for i in range(0, len(unique), 500):
+        chunk = unique[i : i + 500]
+        marks = ",".join("?" * len(chunk))
+        rows = conn.execute(
+            f"SELECT video_id, language, source, text_json FROM transcripts"  # noqa: S608
+            f" WHERE video_id IN ({marks}) AND source != 'none'",  # failed fetches are retried
+            chunk,
+        ).fetchall()
+        for r in rows:
+            vid = r["video_id"]
             out[vid] = Transcript.model_validate(
                 {
                     "video_id": vid,
@@ -213,35 +328,71 @@ def _load_transcripts(conn: sqlite3.Connection, ids: list[str]) -> dict[str, Tra
     return out
 
 
-def _store_transcript(conn: sqlite3.Connection, tr: Transcript) -> None:
-    conn.execute(
-        "INSERT OR REPLACE INTO transcripts (video_id, language, source, text_json)"
-        " VALUES (?, ?, ?, ?)",
-        (tr.video_id, tr.language, tr.source, _LINES.dump_json(tr.lines).decode()),
+def _store_transcripts(conn: db.Connection, trs: list[Transcript]) -> None:
+    if not trs:
+        return
+    conn.executemany(
+        "INSERT INTO transcripts (video_id, language, source, text_json, fetched_at)"
+        " VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)"
+        " ON CONFLICT (video_id) DO UPDATE SET"
+        " language=excluded.language, source=excluded.source,"
+        " text_json=excluded.text_json, fetched_at=CURRENT_TIMESTAMP",
+        [(tr.video_id, tr.language, tr.source, _LINES.dump_json(tr.lines).decode()) for tr in trs],
     )
-    conn.execute(
-        "UPDATE videos SET has_transcript=? WHERE id=?", (int(tr.source != "none"), tr.video_id)
-    )
+    with_tr = [tr.video_id for tr in trs if tr.source != "none"]
+    without_tr = [tr.video_id for tr in trs if tr.source == "none"]
+    for val, group in ((1, with_tr), (0, without_tr)):
+        for i in range(0, len(group), 500):
+            chunk = group[i : i + 500]
+            marks = ",".join("?" * len(chunk))
+            conn.execute(
+                f"UPDATE videos SET has_transcript=? WHERE id IN ({marks})",  # noqa: S608
+                (val, *chunk),
+            )
     conn.commit()
 
 
-def _store_segments(conn: sqlite3.Connection, segments: list[Segment]) -> None:
+def _store_transcript(conn: db.Connection, tr: Transcript) -> None:
+    _store_transcripts(conn, [tr])
+
+
+def _store_segments(conn: db.Connection, segments: list[Segment]) -> None:
+    if not segments:
+        return
     conn.executemany(
         "INSERT INTO segments (id, video_id, start_s, end_s, text, source) VALUES (?,?,?,?,?,?)"
         " ON CONFLICT(id) DO UPDATE SET video_id=excluded.video_id, start_s=excluded.start_s,"
         " end_s=excluded.end_s, text=excluded.text, source=excluded.source",
         [(s.id, s.video_id, s.start_s, s.end_s, s.text, s.source) for s in segments],
     )
+    vids = list(dict.fromkeys(s.video_id for s in segments))
+    keep_ids = {s.id for s in segments}
+    stale_ids: list[str] = []
+    for i in range(0, len(vids), 500):
+        chunk = vids[i : i + 500]
+        marks = ",".join("?" * len(chunk))
+        rows = conn.execute(
+            f"SELECT id FROM segments WHERE video_id IN ({marks})",  # noqa: S608
+            chunk,
+        ).fetchall()
+        stale_ids.extend(r["id"] for r in rows if r["id"] not in keep_ids)
+    for i in range(0, len(stale_ids), 500):
+        chunk = stale_ids[i : i + 500]
+        marks = ",".join("?" * len(chunk))
+        conn.execute(f"DELETE FROM segments WHERE id IN ({marks})", chunk)  # noqa: S608
     conn.commit()
 
 
-def _store_tags(conn: sqlite3.Connection, plan_id: str, tags: list[Tag]) -> None:
+def _store_tags(conn: db.Connection, plan_id: str, tags: list[Tag]) -> None:
     conn.execute("DELETE FROM segment_tags WHERE plan_id=?", (plan_id,))
-    conn.executemany(
-        "INSERT OR REPLACE INTO segment_tags (segment_id, plan_id, topic_id, depth, confidence)"
-        " VALUES (?,?,?,?,?)",
-        [(t.segment_id, plan_id, t.topic_id, t.depth, t.confidence) for t in tags],
-    )
+    if tags:
+        conn.executemany(
+            "INSERT INTO segment_tags (segment_id, plan_id, topic_id, depth, confidence)"
+            " VALUES (?,?,?,?,?)"
+            " ON CONFLICT (segment_id, plan_id, topic_id) DO UPDATE SET"
+            " depth=excluded.depth, confidence=excluded.confidence",
+            [(t.segment_id, plan_id, t.topic_id, t.depth, t.confidence) for t in tags],
+        )
     conn.commit()
 
 
@@ -275,24 +426,90 @@ def build_items(
     return items
 
 
-async def _fetch_transcripts(
-    run: _Run, videos: list[Video], language: Language
-) -> dict[str, Transcript]:
-    have = _load_transcripts(run.conn, [v.id for v in videos])
-    todo = [v.id for v in videos if v.id not in have]
-    langs = transcripts.languages_for(language)
-    sem = asyncio.Semaphore(transcripts.CONCURRENCY)
-    done = 0
+def _next_transcript_candidates(
+    ids_by_topic: dict[str, list[str]],
+    videos: dict[str, Video],
+    have: dict[str, Transcript],
+    attempted: set[str],
+    meta_quality: dict[str, float],
+    per_topic: int,
+) -> list[str]:
+    """Select next-best unfetched video ids for topics lacking `per_topic` valid transcripts."""
+    picked: list[str] = []
+    seen: set[str] = set()
+    for ids in ids_by_topic.values():
+        available = [vid for vid in ids if vid in videos]
+        valid = sum(1 for vid in available if vid in have and have[vid].source != "none")
+        shortfall = per_topic - valid
+        if shortfall <= 0:
+            continue
+        ranked = sorted(available, key=lambda v: -meta_quality.get(v, 0.0))
+        remaining = [vid for vid in ranked if vid not in have and vid not in attempted]
+        for vid in remaining[:shortfall]:
+            if vid not in seen:
+                seen.add(vid)
+                picked.append(vid)
+    return picked
+
+
+async def _fetch_transcript_round(
+    run: _Run,
+    todo: list[str],
+    have: dict[str, Transcript],
+    langs: list[str],
+    sem: asyncio.Semaphore,
+    done_start: int,
+    total_todo: int,
+) -> int:
+    done = done_start
+    pending: list[Transcript] = []
 
     async def one(vid: str) -> None:
         nonlocal done
         tr = await transcripts.fetch_transcript(vid, langs, sem)
         have[vid] = tr
-        _store_transcript(run.conn, tr)
+        pending.append(tr)
         done += 1
-        run.update("fetching", 30 + 15 * done // len(todo), f"Transcripts {done}/{len(todo)}")
+        if len(pending) >= _TRANSCRIPT_BATCH_SIZE:
+            batch = pending[:]
+            pending.clear()
+            await asyncio.to_thread(_with_conn, lambda c, b=batch: _store_transcripts(c, b))
+        pct = 30 + min(15, 15 * done // max(total_todo, 1))
+        await run.update_throttled("fetching", pct, f"Transcripts {done}/{total_todo}")
 
     await asyncio.gather(*(one(v) for v in todo))
+    if pending:
+        await asyncio.to_thread(_with_conn, lambda c: _store_transcripts(c, pending))
+    return done
+
+
+async def _fetch_transcripts(
+    run: _Run,
+    ids_by_topic: dict[str, list[str]],
+    videos: dict[str, Video],
+    language: Language,
+    per_topic: int,
+) -> dict[str, Transcript]:
+    all_vids = list(videos.keys())
+    have = await asyncio.to_thread(_with_conn, lambda c: _load_transcripts(c, all_vids))
+    meta_videos = [v.model_copy(update={"has_transcript": v.id in have}) for v in videos.values()]
+    meta_quality = score.quality_scores(meta_videos)
+    langs = transcripts.languages_for(language)
+    sem = asyncio.Semaphore(transcripts.CONCURRENCY)
+    attempted: set[str] = set(have.keys())
+    done = 0
+    total_todo = 0
+
+    while True:
+        todo = _next_transcript_candidates(
+            ids_by_topic, videos, have, attempted, meta_quality, per_topic
+        )
+        if not todo:
+            break
+        attempted.update(todo)
+        total_todo += len(todo)
+        done = await _fetch_transcript_round(run, todo, have, langs, sem, done, total_todo)
+
     return have
 
 
@@ -304,8 +521,10 @@ async def _stage_search(
     cfg: Settings,
     notes: list[str],
 ) -> dict[str, list[str]]:
-    run.update("searching", 5, f"Searching {len(topics)} topics")
-    ids_by_topic, misses = _cached_search(run.conn, topics, language)
+    await run.update("searching", 5, f"Searching {len(topics)} topics")
+    ids_by_topic, misses = await asyncio.to_thread(
+        _with_conn, lambda c: _cached_search(c, topics, language)
+    )
     if misses:
         try:
             out = await search.search_topics(
@@ -317,10 +536,12 @@ async def _stage_search(
         else:
             run.quota += out.quota_units
             ids_by_topic.update(out.video_ids)
-            _store_search(run.conn, misses, out.video_ids, language)
+            await asyncio.to_thread(
+                _with_conn, lambda c: _store_search(c, misses, out.video_ids, language)
+            )
             if out.quota_exceeded:
                 notes.append("YouTube quota exceeded")
-    run.update("searching", 20, "Search done")
+    await run.update("searching", 20, "Search done")
     run.stage_done("search")
     return ids_by_topic
 
@@ -334,8 +555,8 @@ async def _stage_fetch(
     notes: list[str],
 ) -> tuple[dict[str, Video], dict[str, Transcript]]:
     all_ids = list(dict.fromkeys(v for ids in ids_by_topic.values() for v in ids))
-    run.update("fetching", 22, f"Fetching {len(all_ids)} videos")
-    videos = _load_videos(run.conn, all_ids)
+    await run.update("fetching", 22, f"Fetching {len(all_ids)} videos")
+    videos = await asyncio.to_thread(_with_conn, lambda c: _load_videos(c, all_ids))
     missing = [v for v in all_ids if v not in videos]
     if missing:
         try:
@@ -345,14 +566,14 @@ async def _stage_fetch(
             notes.append("video metadata failed")
         else:
             run.quota += vout.quota_units
-            _store_videos(run.conn, vout.videos)
+            await asyncio.to_thread(_with_conn, lambda c: _store_videos(c, vout.videos))
             videos.update({v.id: v for v in vout.videos})
             if vout.quota_exceeded:
                 notes.append("YouTube quota exceeded")
-    run.update("fetching", 30, f"{len(videos)} videos")
-    trs = await _fetch_transcripts(run, list(videos.values()), language)
+    await run.update("fetching", 30, f"{len(videos)} videos")
+    trs = await _fetch_transcripts(run, ids_by_topic, videos, language, cfg.tag_videos_per_topic)
     videos = {
-        k: v.model_copy(update={"has_transcript": trs[k].source != "none"})
+        k: v.model_copy(update={"has_transcript": k in trs and trs[k].source != "none"})
         for k, v in videos.items()
     }
     run.stage_done("fetch")
@@ -368,7 +589,7 @@ async def _stage_tag(
     cfg: Settings,
     notes: list[str],
 ) -> list[Tag]:
-    run.update("tagging", 45, f"Tagging {len(chosen)} segments")
+    await run.update("tagging", 45, f"Tagging {len(chosen)} segments")
     tags: list[Tag] = []
     if not cfg.groq_api_keys:
         notes.append("no GROQ_API_KEY configured, tagging skipped")
@@ -383,14 +604,14 @@ async def _stage_tag(
             run.tokens += tout.tokens
             if tout.failed_batches:
                 notes.append(f"{tout.failed_batches} tag batches failed")
-    _store_tags(run.conn, plan_id, tags)
+    await asyncio.to_thread(_with_conn, lambda c: _store_tags(c, plan_id, tags))
     run.stage_done("tag")
     return tags
 
 
-def _stage_optimize(
+async def _stage_optimize(
     run: _Run,
-    plan: sqlite3.Row,
+    plan: db.Row,
     topics: list[Topic],
     segments: list[Segment],
     tags: list[Tag],
@@ -399,7 +620,7 @@ def _stage_optimize(
     cfg: Settings,
 ) -> ResultOut:
     level = cast(Level, plan["level"])
-    run.update("optimizing", 85, "Choosing the smallest set of videos")
+    await run.update("optimizing", 85, "Choosing the smallest set of videos")
     res = cover.cover(
         topics, segments, tags, quality, level, plan["budget_minutes"], cfg.tag_confidence_min
     )
@@ -414,38 +635,59 @@ def _stage_optimize(
 
 
 async def _pipeline(
-    run: _Run, client: httpx.AsyncClient, plan: sqlite3.Row, cfg: Settings
+    run: _Run, client: httpx.AsyncClient, plan: db.Row, topics: list[Topic], cfg: Settings
 ) -> ResultOut:
     plan_id: str = plan["id"]
     language = cast(Language, plan["language"])
-    topics = _load_topics(run.conn, plan_id)
     notes: list[str] = []
     ids_by_topic = await _stage_search(run, client, topics, language, cfg, notes)
     videos, trs = await _stage_fetch(run, client, ids_by_topic, language, cfg, notes)
     segments: list[Segment] = []
-    for v in videos.values():
-        segments.extend(segment.build_segments(v, trs[v.id], cfg.segment_window_seconds))
-    _store_segments(run.conn, segments)
+    for vid, tr in trs.items():
+        v = videos.get(vid)
+        if v is not None:
+            segments.extend(segment.build_segments(v, tr, cfg.segment_window_seconds))
+    await asyncio.to_thread(_with_conn, lambda c: _store_segments(c, segments))
     quality = score.quality_scores(list(videos.values()))
     chosen = tag.select_segments(topics, ids_by_topic, quality, segments, cfg.tag_videos_per_topic)
     tags = await _stage_tag(run, client, plan_id, topics, chosen, cfg, notes)
-    result = _stage_optimize(run, plan, topics, segments, tags, quality, videos, cfg)
+    result = await _stage_optimize(run, plan, topics, segments, tags, quality, videos, cfg)
     run.message = ("Done. " + "; ".join(notes)) if notes else "Done"
     return result
 
 
-async def run_job(job_id: str, plan_id: str) -> None:
-    """Background entry point. Only a bug marks the job `failed`."""
-    conn = db.connect()
-    run = _Run(conn, job_id)
-    try:
+def _db_load_job_inputs(job_id: str, plan_id: str) -> tuple[db.Row, list[Topic]]:
+    def _op(conn: db.Connection) -> tuple[db.Row, list[Topic]]:
         plan = conn.execute("SELECT * FROM plans WHERE id=?", (plan_id,)).fetchone()
-        run.update("queued", 0, "Starting")
-        async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as client:
-            result = await _pipeline(run, client, plan, get_settings())
+        if plan is None:
+            raise RuntimeError(f"Plan {plan_id} not found")
+        topics = _load_topics(conn, plan_id)
         conn.execute(
-            "INSERT OR REPLACE INTO results (plan_id, items_json, uncovered_json, total_minutes)"
-            " VALUES (?,?,?,?)",
+            "UPDATE jobs SET status='queued', progress=0, message='Starting',"
+            " updated_at=CURRENT_TIMESTAMP WHERE id=?",
+            (job_id,),
+        )
+        conn.commit()
+        return plan, topics
+
+    return _with_conn(_op)
+
+
+def _db_save_result_and_finish(
+    job_id: str,
+    plan_id: str,
+    result: ResultOut,
+    message: str,
+    quota: int,
+    tokens: int,
+) -> None:
+    def _op(conn: db.Connection) -> None:
+        conn.execute(
+            "INSERT INTO results (plan_id, items_json, uncovered_json, total_minutes, created_at)"
+            " VALUES (?,?,?,?,CURRENT_TIMESTAMP)"
+            " ON CONFLICT (plan_id) DO UPDATE SET"
+            " items_json=excluded.items_json, uncovered_json=excluded.uncovered_json,"
+            " total_minutes=excluded.total_minutes, created_at=CURRENT_TIMESTAMP",
             (
                 plan_id,
                 json.dumps([i.model_dump() for i in result.items]),
@@ -453,13 +695,68 @@ async def run_job(job_id: str, plan_id: str) -> None:
                 result.total_minutes,
             ),
         )
-        run.update("done", 100)
-        conn.execute("UPDATE jobs SET finished_at=CURRENT_TIMESTAMP WHERE id=?", (job_id,))
+        conn.execute(
+            "UPDATE jobs SET status='done', progress=100, message=?, quota_units=?, llm_tokens=?,"
+            " updated_at=CURRENT_TIMESTAMP, finished_at=CURRENT_TIMESTAMP WHERE id=?",
+            (message, quota, tokens, job_id),
+        )
         conn.commit()
-    except Exception as exc:
-        log.exception("job_id=%s run crashed", job_id)
-        run.update("failed", None, f"Internal error: {type(exc).__name__}")
-        conn.execute("UPDATE jobs SET finished_at=CURRENT_TIMESTAMP WHERE id=?", (job_id,))
-        conn.commit()
+
+    _with_conn(_op)
+
+
+async def run_job(
+    job_id: str,
+    plan_id: str,
+    http_client: httpx.AsyncClient | None = None,
+    tasks_set: set[asyncio.Task[None]] | None = None,
+) -> None:
+    """Background entry point. Only a bug marks the job `failed`."""
+    task = asyncio.current_task()
+    if tasks_set is not None and task is not None:
+        tasks_set.add(cast(asyncio.Task[None], task))
+    run = _Run(job_id)
+    try:
+        plan, topics = await asyncio.to_thread(_db_load_job_inputs, job_id, plan_id)
+        run.progress, run.message = 0, "Starting"
+        cfg = get_settings()
+        if http_client is not None and not http_client.is_closed:
+            result = await _pipeline(run, http_client, plan, topics, cfg)
+        else:
+            async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as owned_client:
+                result = await _pipeline(run, owned_client, plan, topics, cfg)
+        await asyncio.to_thread(
+            _db_save_result_and_finish,
+            job_id,
+            plan_id,
+            result,
+            run.message,
+            run.quota,
+            run.tokens,
+        )
+    except asyncio.CancelledError:
+        log.warning("job_id=%s cancelled", job_id)
+        await asyncio.shield(
+            asyncio.to_thread(
+                _mark_job_failed,
+                job_id,
+                run.progress,
+                "Job interrupted (server shutting down)",
+                run.quota,
+                run.tokens,
+            )
+        )
+        raise
+    except Exception as exc:  # noqa: BLE001  # background boundary: must mark job failed safely
+        log.error("job_id=%s run crashed error=%s", job_id, _err(exc))
+        await asyncio.to_thread(
+            _mark_job_failed,
+            job_id,
+            run.progress,
+            f"Internal error: {type(exc).__name__}",
+            run.quota,
+            run.tokens,
+        )
     finally:
-        conn.close()
+        if tasks_set is not None and task is not None:
+            tasks_set.discard(cast(asyncio.Task[None], task))

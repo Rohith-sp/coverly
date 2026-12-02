@@ -2,10 +2,15 @@
 
 from functools import lru_cache
 from pathlib import Path
+from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 API_DIR = Path(__file__).resolve().parent
+_SQLITE_PREFIX = "sqlite:///"
+_PG_PREFIXES = ("postgresql://", "postgres://")
+_LOCAL_PG_HOSTS = {"localhost", "127.0.0.1", "::1"}
 
 
 class Settings(BaseSettings):
@@ -17,15 +22,42 @@ class Settings(BaseSettings):
     llm_model_large: str = ""
     llm_model_small: str = ""
     db_url: str = "sqlite:///./coverly.db"
-    max_topics: int = 40
-    daily_quota_limit: int = 10000
-    search_results_per_topic: int = 10
-    segment_window_seconds: int = 240
-    segment_text_max_chars: int = 1500
-    tag_videos_per_topic: int = 5
-    tag_batch_size: int = 8
-    tag_confidence_min: float = 0.6
+    max_topics: int = Field(default=40, ge=1, le=40)
+    daily_quota_limit: int = Field(default=10000, ge=0)
+    search_results_per_topic: int = Field(default=10, ge=1, le=50)
+    segment_window_seconds: int = Field(default=240, ge=30, le=3600)
+    segment_text_max_chars: int = Field(default=1500, ge=20, le=10000)
+    tag_videos_per_topic: int = Field(default=5, ge=1, le=20)
+    tag_batch_size: int = Field(default=8, ge=1, le=20)
+    tag_confidence_min: float = Field(default=0.6, ge=0.0, le=1.0)
     cors_origin: str = "http://localhost:3000"
+    allowed_hosts: str = "*"
+    enable_docs: bool = True
+    rate_limit_write_rpm: int = Field(default=30, ge=1)
+    rate_limit_run_rpm: int = Field(default=10, ge=1)
+    supabase_url: str = ""
+    supabase_jwt_secret: str = ""
+    require_verified_email: bool = True
+
+    @field_validator("supabase_url")
+    @classmethod
+    def _validate_supabase_url(cls, v: str) -> str:
+        cleaned = v.strip().rstrip("/")
+        if cleaned and not cleaned.startswith(("https://", "http://")):
+            raise ValueError("SUPABASE_URL must start with https:// or http://")
+        return cleaned
+
+    @property
+    def auth_enabled(self) -> bool:
+        """True when Supabase Auth JWT verification is configured."""
+        return bool(self.supabase_url.strip() or self.supabase_jwt_secret.strip())
+
+    @property
+    def cors_origins(self) -> list[str]:
+        """Normalized CORS origins (whitespace and trailing slashes stripped)."""
+        return [
+            cleaned for raw in self.cors_origin.split(",") if (cleaned := raw.strip().rstrip("/"))
+        ]
 
     @property
     def groq_api_keys(self) -> list[str]:
@@ -33,12 +65,32 @@ class Settings(BaseSettings):
         return [k for k in (self.groq_api_key_1, self.groq_api_key_2) if k]
 
     @property
+    def is_postgres(self) -> bool:
+        """True when `DB_URL` targets PostgreSQL / Supabase."""
+        return self.db_url.startswith(_PG_PREFIXES)
+
+    @property
+    def postgres_url(self) -> str:
+        """Normalized PostgreSQL DSN; enables `sslmode=require` for remote hosts like Supabase."""
+        if not self.is_postgres:
+            raise ValueError("DB_URL is not a PostgreSQL URL")
+        dsn = self.db_url
+        if dsn.startswith("postgres://"):
+            dsn = "postgresql://" + dsn.removeprefix("postgres://")
+        parsed = urlparse(dsn)
+        query = dict(parse_qsl(parsed.query, keep_blank_values=True))
+        host = (parsed.hostname or "").lower()
+        if host and host not in _LOCAL_PG_HOSTS and "sslmode" not in query:
+            query["sslmode"] = "require"
+            dsn = urlunparse(parsed._replace(query=urlencode(query)))
+        return dsn
+
+    @property
     def db_path(self) -> Path:
         """Filesystem path from a `sqlite:///` URL; relative paths resolve against `api/`."""
-        prefix = "sqlite:///"
-        if not self.db_url.startswith(prefix):
-            raise ValueError(f"DB_URL must start with {prefix!r} in v0")
-        path = Path(self.db_url.removeprefix(prefix))
+        if not self.db_url.startswith(_SQLITE_PREFIX):
+            raise ValueError(f"DB_URL must start with {_SQLITE_PREFIX!r} for SQLite")
+        path = Path(self.db_url.removeprefix(_SQLITE_PREFIX))
         return path if path.is_absolute() else API_DIR / path
 
 

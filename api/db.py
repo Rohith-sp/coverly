@@ -1,20 +1,30 @@
-"""SQLite connection and schema (PRD §11). Raw `sqlite3`, parameterized queries only."""
+"""Database connection and schema (PRD §11). Supports SQLite and PostgreSQL/Supabase."""
 
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any, Protocol, cast
+
+import psycopg
+from psycopg.rows import dict_row
+from psycopg_pool import ConnectionPool
 
 from config import get_settings
 
-SCHEMA = """
+Row = dict[str, Any]  # heterogeneous SQL column values per row
+IntegrityError = (sqlite3.IntegrityError, psycopg.IntegrityError)
+
+_SCHEMA_TEMPLATE = """
 CREATE TABLE IF NOT EXISTS plans (
     id TEXT PRIMARY KEY,
+    user_id TEXT,
     title TEXT NOT NULL,
     raw_input TEXT NOT NULL,
     level TEXT NOT NULL,
     language TEXT NOT NULL,
     budget_minutes INTEGER,
-    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+    created_at {ts} NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
 CREATE TABLE IF NOT EXISTS topics (
@@ -35,8 +45,9 @@ CREATE TABLE IF NOT EXISTS jobs (
     message TEXT NOT NULL DEFAULT '',
     quota_units INTEGER NOT NULL DEFAULT 0,
     llm_tokens INTEGER NOT NULL DEFAULT 0,
-    started_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    finished_at TIMESTAMP
+    started_at {ts} NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at {ts} NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    finished_at {ts}
 );
 CREATE INDEX IF NOT EXISTS idx_jobs_plan ON jobs(plan_id);
 CREATE INDEX IF NOT EXISTS idx_jobs_started ON jobs(started_at);
@@ -49,10 +60,10 @@ CREATE TABLE IF NOT EXISTS videos (
     duration_s INTEGER NOT NULL,
     views INTEGER NOT NULL,
     likes INTEGER NOT NULL,
-    published_at TIMESTAMP,
+    published_at {ts},
     description TEXT NOT NULL,
     has_transcript INTEGER NOT NULL DEFAULT 0,
-    fetched_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+    fetched_at {ts} NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
 CREATE TABLE IF NOT EXISTS transcripts (
@@ -60,7 +71,7 @@ CREATE TABLE IF NOT EXISTS transcripts (
     language TEXT,
     source TEXT NOT NULL,
     text_json TEXT NOT NULL,
-    fetched_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+    fetched_at {ts} NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
 CREATE TABLE IF NOT EXISTS segments (
@@ -88,7 +99,7 @@ CREATE TABLE IF NOT EXISTS search_cache (
     query TEXT NOT NULL,
     language TEXT NOT NULL,
     video_ids TEXT NOT NULL,
-    cached_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    cached_at {ts} NOT NULL DEFAULT CURRENT_TIMESTAMP,
     PRIMARY KEY (query, language)
 );
 CREATE INDEX IF NOT EXISTS idx_search_cache_cached_at ON search_cache(cached_at);
@@ -98,30 +109,226 @@ CREATE TABLE IF NOT EXISTS results (
     items_json TEXT NOT NULL,
     uncovered_json TEXT NOT NULL,
     total_minutes INTEGER NOT NULL,
-    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+    created_at {ts} NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 """
 
+_PLANS_USER_INDEX = "CREATE INDEX IF NOT EXISTS idx_plans_user ON plans(user_id);"
+_PG_PARTIAL_INDEX = (
+    "CREATE INDEX IF NOT EXISTS idx_jobs_active_started"
+    " ON jobs(updated_at) WHERE status NOT IN ('done', 'failed');"
+)
+SCHEMA = _SCHEMA_TEMPLATE.format(ts="TIMESTAMP") + "\n" + _PLANS_USER_INDEX
+PG_SCHEMA = (
+    _SCHEMA_TEMPLATE.format(ts="TIMESTAMPTZ") + "\n" + _PLANS_USER_INDEX + "\n" + _PG_PARTIAL_INDEX
+)
 
-def connect(path: Path | None = None) -> sqlite3.Connection:
-    """Open a connection with WAL, foreign keys and dict-like rows.
+_pool: ConnectionPool[psycopg.Connection[Row]] | None = None
+_pool_dsn: str | None = None
 
-    `check_same_thread=False`: FastAPI may open a request-scoped connection on one thread and use
-    it on another (sync dependency, async endpoint). Each connection still serves one request.
-    """
-    conn = sqlite3.connect(path or get_settings().db_path, timeout=10, check_same_thread=False)
-    conn.row_factory = sqlite3.Row
+
+class Cursor(Protocol):
+    """Minimal cursor surface shared by `sqlite3.Cursor` and `psycopg.Cursor`."""
+
+    def fetchone(self) -> Row | None: ...
+    def fetchall(self) -> list[Row]: ...
+    def __iter__(self) -> Iterator[Row]: ...
+
+
+def _dict_row_factory(cursor: sqlite3.Cursor, values: tuple[object, ...]) -> Row:
+    cols = [col[0] for col in cursor.description or ()]
+    return dict(zip(cols, values, strict=True))
+
+
+def translate_qmarks(sql: str) -> str:
+    """Convert SQLite `?` placeholders to psycopg `%s`, ignoring `?` inside `'...'` literals."""
+    out: list[str] = []
+    in_quote = False
+    i = 0
+    n = len(sql)
+    while i < n:
+        ch = sql[i]
+        if ch == "'":
+            out.append(ch)
+            if in_quote and i + 1 < n and sql[i + 1] == "'":
+                out.append("'")
+                i += 2
+                continue
+            in_quote = not in_quote
+        elif ch == "?" and not in_quote:
+            out.append("%s")
+        else:
+            out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+class Connection:
+    """Thin DB wrapper unifying SQLite and PostgreSQL (Supabase) connections."""
+
+    def __init__(
+        self,
+        raw: sqlite3.Connection | psycopg.Connection[Row],
+        *,
+        is_postgres: bool,
+        pool: ConnectionPool[psycopg.Connection[Row]] | None = None,
+    ) -> None:
+        self._raw = raw
+        self.is_postgres = is_postgres
+        self._pool = pool
+        self._closed = False
+
+    def execute(self, sql: str, params: Sequence[object] = ()) -> Cursor:
+        if self.is_postgres:
+            pg = cast(psycopg.Connection[Row], self._raw)
+            return cast(Cursor, pg.execute(translate_qmarks(sql), params))
+        sq = cast(sqlite3.Connection, self._raw)
+        return cast(Cursor, sq.execute(sql, params))
+
+    def executemany(self, sql: str, params_seq: Sequence[Sequence[object]]) -> None:
+        if not params_seq:
+            return
+        if self.is_postgres:
+            pg = cast(psycopg.Connection[Row], self._raw)
+            with pg.cursor() as cur:
+                cur.executemany(translate_qmarks(sql), params_seq)
+            return
+        sq = cast(sqlite3.Connection, self._raw)
+        sq.executemany(sql, params_seq)
+
+    def commit(self) -> None:
+        self._raw.commit()
+
+    def rollback(self) -> None:
+        self._raw.rollback()
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        if self._pool is not None:
+            pg = cast(psycopg.Connection[Row], self._raw)
+            if not pg.closed:
+                pg.rollback()
+            self._pool.putconn(pg)
+        else:
+            self._raw.close()
+
+
+def init_pool() -> None:
+    """Open a PostgreSQL connection pool when `DB_URL` targets Postgres/Supabase."""
+    global _pool, _pool_dsn
+    cfg = get_settings()
+    if not cfg.is_postgres:
+        return
+    dsn = cfg.postgres_url
+    if _pool is not None and _pool_dsn == dsn:
+        return
+    close_pool()
+    _pool = ConnectionPool(
+        conninfo=dsn,
+        min_size=1,
+        max_size=10,
+        timeout=10.0,
+        max_lifetime=300.0,
+        open=True,
+        kwargs={"row_factory": dict_row, "prepare_threshold": None, "connect_timeout": 10},
+    )
+    _pool_dsn = dsn
+
+
+def close_pool() -> None:
+    """Close the PostgreSQL pool if open."""
+    global _pool, _pool_dsn
+    if _pool is not None:
+        _pool.close()
+        _pool = None
+        _pool_dsn = None
+
+
+def _connect_sqlite(path: Path) -> Connection:
+    conn = sqlite3.connect(path, timeout=10, check_same_thread=False)
+    conn.row_factory = _dict_row_factory
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA foreign_keys=ON")
-    return conn
+    return Connection(conn, is_postgres=False)
 
 
-def init_schema(conn: sqlite3.Connection) -> None:
-    conn.executescript(SCHEMA)
+def connect(path: Path | None = None) -> Connection:
+    """Open a SQLite or PostgreSQL/Supabase connection."""
+    if path is not None:
+        return _connect_sqlite(path)
+    cfg = get_settings()
+    if cfg.is_postgres:
+        dsn = cfg.postgres_url
+        if _pool is not None and _pool_dsn == dsn:
+            return Connection(_pool.getconn(), is_postgres=True, pool=_pool)
+        pg = psycopg.connect(dsn, row_factory=dict_row, prepare_threshold=None, connect_timeout=10)
+        return Connection(pg, is_postgres=True)
+    return _connect_sqlite(cfg.db_path)
+
+
+def init_schema(conn: Connection) -> None:
+    """Create all tables and indexes idempotently."""
+    if conn.is_postgres:
+        conn.execute("SELECT pg_advisory_xact_lock(726381)")
+        for stmt in _SCHEMA_TEMPLATE.format(ts="TIMESTAMPTZ").split(";"):
+            clean = stmt.strip()
+            if clean:
+                conn.execute(clean)
+        conn.execute("ALTER TABLE plans ADD COLUMN IF NOT EXISTS user_id TEXT")
+        conn.execute(_PLANS_USER_INDEX.rstrip(";"))
+        conn.execute(
+            "ALTER TABLE jobs ADD COLUMN IF NOT EXISTS updated_at"
+            " TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP"
+        )
+        conn.execute(_PG_PARTIAL_INDEX.rstrip(";"))
+        conn.commit()
+        return
+    sq = cast(sqlite3.Connection, conn._raw)
+    sq.executescript(_SCHEMA_TEMPLATE.format(ts="TIMESTAMP"))
+    plan_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(plans)").fetchall()}
+    if "user_id" not in plan_cols:
+        conn.execute("ALTER TABLE plans ADD COLUMN user_id TEXT")
+    conn.execute(_PLANS_USER_INDEX.rstrip(";"))
+    cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(jobs)").fetchall()}
+    if "updated_at" not in cols:
+        conn.execute("ALTER TABLE jobs ADD COLUMN updated_at TIMESTAMP")
+        conn.execute(
+            "UPDATE jobs SET updated_at = COALESCE(started_at, CURRENT_TIMESTAMP)"
+            " WHERE updated_at IS NULL"
+        )
     conn.commit()
 
 
-def get_conn() -> Iterator[sqlite3.Connection]:
+def acquire_job_lock(conn: Connection) -> None:
+    """Serialize job checks and mutations across concurrent requests/workers."""
+    if conn.is_postgres:
+        conn.execute("SELECT pg_advisory_xact_lock(726382)")
+        return
+    sq = cast(sqlite3.Connection, conn._raw)
+    if not sq.in_transaction:
+        conn.execute("BEGIN IMMEDIATE")
+
+
+def utc_param(conn: Connection, dt: datetime) -> datetime | str:
+    """Format a UTC timestamp for Postgres (`TIMESTAMPTZ`) or SQLite (`CURRENT_TIMESTAMP`)."""
+    utc = dt.astimezone(UTC)
+    return utc if conn.is_postgres else utc.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def utc_cutoff(conn: Connection, *, minutes: int = 0, days: int = 0) -> datetime | str:
+    """UTC timestamp `minutes`/`days` in the past, formatted for the active backend."""
+    return utc_param(conn, datetime.now(UTC) - timedelta(minutes=minutes, days=days))
+
+
+def utc_today_start(conn: Connection) -> datetime | str:
+    """Start of the current UTC day (00:00:00Z), formatted for the active backend."""
+    now = datetime.now(UTC)
+    return utc_param(conn, now.replace(hour=0, minute=0, second=0, microsecond=0))
+
+
+def get_conn() -> Iterator[Connection]:
     """FastAPI dependency: one connection per request."""
     conn = connect()
     try:

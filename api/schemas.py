@@ -4,12 +4,17 @@ Only the main session edits this file. Web types in `web/lib/api.ts` mirror the 
 """
 
 import unicodedata
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 MAX_INPUT_CHARS = 20_000
 MAX_TOPICS = 40  # hard v0 cap (PRD §6 F3); config.max_topics may lower it, never raise it
+_ALLOWED_TEXT_CONTROLS = frozenset("\n\r\t")
+_YOUTUBE_URL_PREFIXES = ("https://www.youtube.com/", "https://youtu.be/")
+_YTIMG_PREFIX = "https://i.ytimg.com/"
+
+TopicId = Annotated[str, Field(min_length=1, max_length=64)]
 
 Level = Literal["beginner", "interview", "deep"]
 Language = Literal["en", "hi", "both"]
@@ -28,15 +33,21 @@ def _no_control_chars(v: str) -> str:
     return v
 
 
+def _no_control_chars_multiline(v: str) -> str:
+    if any(unicodedata.category(c) == "Cc" and c not in _ALLOWED_TEXT_CONTROLS for c in v):
+        raise ValueError("control characters are not allowed")
+    return v
+
+
 class _Strict(BaseModel):
-    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True, allow_inf_nan=False)
 
 
 # --------------------------------------------------------------------------- API
 
 
 class TopicOut(_Strict):
-    topic_id: str
+    topic_id: TopicId
     name: str
 
 
@@ -53,6 +64,8 @@ class PlanCreate(_Strict):
     language: Language
     budget_hours: float | None = Field(default=None, gt=0, le=1000)
 
+    _clean_text = field_validator("text")(_no_control_chars_multiline)
+
 
 class PlanOut(_Strict):
     """Response of POST /plans and GET /plans/{id}."""
@@ -63,6 +76,18 @@ class PlanOut(_Strict):
     language: Language
     budget_hours: float | None
     modules: list[ModuleOut]
+
+
+class PlanSummary(_Strict):
+    """Response item of GET /plans."""
+
+    plan_id: str
+    title: str
+    level: Level
+    language: Language
+    budget_hours: float | None
+    created_at: str
+    has_result: bool
 
 
 class TopicIn(_Strict):
@@ -117,7 +142,7 @@ class JobOut(_Strict):
 
 
 class TopicRef(_Strict):
-    topic_id: str
+    topic_id: TopicId
     name: str
     depth: Depth
 
@@ -133,9 +158,23 @@ class ResultItem(_Strict):
     topics: list[TopicRef]
     reason: str
 
+    @field_validator("url")
+    @classmethod
+    def _valid_url(cls, v: str) -> str:
+        if not v.startswith(_YOUTUBE_URL_PREFIXES):
+            raise ValueError("url must be a YouTube HTTPS URL")
+        return v
+
+    @field_validator("thumbnail")
+    @classmethod
+    def _valid_thumbnail(cls, v: str) -> str:
+        if not v.startswith(_YTIMG_PREFIX):
+            raise ValueError("thumbnail must be an i.ytimg.com HTTPS URL")
+        return v
+
 
 class UncoveredTopic(_Strict):
-    topic_id: str
+    topic_id: TopicId
     name: str
     module: str
     reason: UncoveredReason
@@ -172,6 +211,8 @@ class ParsedModule(_LLM):
     name: str = Field(min_length=1, max_length=200)
     topics: list[str] = Field(min_length=1)
 
+    _single_line = field_validator("name")(_no_control_chars)
+
     @field_validator("topics")
     @classmethod
     def _non_empty(cls, v: list[str]) -> list[str]:
@@ -180,6 +221,8 @@ class ParsedModule(_LLM):
             raise ValueError("topic too long")
         if not cleaned:
             raise ValueError("module has no topics")
+        for t in cleaned:
+            _no_control_chars(t)
         return cleaned
 
 
@@ -189,9 +232,11 @@ class ParsedPlan(_LLM):
     title: str = Field(min_length=1, max_length=200)
     modules: list[ParsedModule] = Field(min_length=1)
 
+    _single_line = field_validator("title")(_no_control_chars)
+
 
 class LLMTag(_LLM):
-    topic_id: str
+    topic_id: TopicId
     depth: Depth
     confidence: float = Field(ge=0, le=1)
 
@@ -212,7 +257,7 @@ class LLMTagBatch(_LLM):
 
 
 class Topic(_Strict):
-    topic_id: str
+    topic_id: TopicId
     module: str
     name: str
     position: int  # 0-based syllabus order across the whole plan
@@ -258,7 +303,7 @@ class Segment(_Strict):
 
 class Tag(_Strict):
     segment_id: str
-    topic_id: str
+    topic_id: TopicId
     depth: Depth
     confidence: float = Field(ge=0, le=1)
 
