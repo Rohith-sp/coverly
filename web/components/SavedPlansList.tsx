@@ -1,7 +1,7 @@
 import Link from "next/link";
 import { ApiError, listPlans, type Language, type Level, type PlanSummary } from "@/lib/api";
 import { ErrorBox } from "@/components/ErrorBox";
-import { btn2Cls, cardCls } from "@/components/ui";
+import { btn2Cls, cardCls, chipCls } from "@/components/ui";
 
 const LEVEL_LABELS: Record<Level, string> = {
   beginner: "Beginner",
@@ -17,45 +17,35 @@ const LANGUAGE_LABELS: Record<Language, string> = {
 
 function formatDate(raw: string): string {
   const date = new Date(raw);
-  if (Number.isNaN(date.getTime())) {
-    return "";
-  }
+  if (Number.isNaN(date.getTime())) return "";
   return new Intl.DateTimeFormat("en-US", {
     month: "short",
     day: "numeric",
     year: "numeric",
+    timeZone: "UTC",
   }).format(date);
-}
-
-function formatBudget(hours: number | null): string | null {
-  if (hours === null) return null;
-  const rounded = Math.round(hours * 10) / 10;
-  return `${rounded}h budget`;
 }
 
 export function SavedPlansLoading() {
   return (
-    <section aria-label="Loading saved watch plans" className="space-y-3">
-      <div className="h-5 w-40 animate-pulse rounded bg-slate-200 dark:bg-slate-800" />
+    <section aria-label="Loading saved plans" role="status" className="space-y-3">
+      <div className="skeleton h-6 w-40" />
       <div className="grid gap-3 sm:grid-cols-2">
         {[0, 1].map((idx) => (
-          <div
-            key={idx}
-            className={`${cardCls} space-y-3 p-4 sm:p-5`}
-          >
-            <div className="flex items-center justify-between gap-3">
-              <div className="h-4 w-2/3 animate-pulse rounded bg-slate-200 dark:bg-slate-800" />
-              <div className="h-5 w-14 animate-pulse rounded-full bg-slate-200 dark:bg-slate-800" />
-            </div>
-            <div className="h-3.5 w-1/2 animate-pulse rounded bg-slate-100 dark:bg-slate-800/70" />
-          </div>
+          <div key={idx} className="skeleton h-[118px] rounded-2xl" />
         ))}
       </div>
     </section>
   );
 }
 
-export async function SavedPlansList() {
+export async function SavedPlansList({
+  limit,
+  showTitle = true,
+}: {
+  limit?: number;
+  showTitle?: boolean;
+}) {
   let plans: PlanSummary[];
 
   try {
@@ -64,14 +54,11 @@ export async function SavedPlansList() {
     const isUnauthorized = err instanceof ApiError && err.status === 401;
     return (
       <section aria-labelledby="saved-plans-heading" className="space-y-3">
-        <h2
-          id="saved-plans-heading"
-          className="text-lg font-semibold tracking-tight text-slate-900 dark:text-slate-50"
-        >
-          Your watch plans
+        <h2 id="saved-plans-heading" className={showTitle ? "font-display text-xl font-semibold" : "sr-only"}>
+          Your plans
         </h2>
         <ErrorBox
-          title="Could not load saved plans"
+          title="Could not load your plans"
           message={err instanceof Error ? err.message : "Failed to load saved plans."}
         >
           {isUnauthorized ? (
@@ -79,8 +66,8 @@ export async function SavedPlansList() {
               Sign in again
             </Link>
           ) : (
-            <Link href="/" className={btn2Cls}>
-              Retry
+            <Link href="/plans" className={btn2Cls}>
+              Try again
             </Link>
           )}
         </ErrorBox>
@@ -88,83 +75,78 @@ export async function SavedPlansList() {
     );
   }
 
+  const shown = limit ? plans.slice(0, limit) : plans;
+  const hasMore = limit !== undefined && plans.length > limit;
+
   return (
-    <section aria-labelledby="saved-plans-heading" className="space-y-3">
+    <section aria-labelledby="saved-plans-heading" className="space-y-4">
       <div className="flex items-center justify-between gap-2">
         <h2
           id="saved-plans-heading"
-          className="text-lg font-semibold tracking-tight text-slate-900 dark:text-slate-50"
+          className={showTitle ? "font-display text-xl font-semibold tracking-tight text-ink" : "sr-only"}
         >
-          Your watch plans
+          Recent plans
         </h2>
-        {plans.length > 0 && (
-          <span className="rounded-full bg-slate-100 px-2.5 py-0.5 text-xs font-medium tabular-nums text-slate-600 dark:bg-slate-800 dark:text-slate-300">
-            {plans.length}
-          </span>
+        {hasMore && (
+          <Link href="/plans" className="text-sm font-medium text-accent hover:underline">
+            View all {plans.length} →
+          </Link>
         )}
       </div>
 
       {plans.length === 0 ? (
-        <div className="rounded-xl border border-dashed border-slate-300 bg-white/60 p-6 text-center dark:border-slate-800 dark:bg-slate-900/40">
-          <p className="text-sm font-medium text-slate-800 dark:text-slate-200">
-            No saved watch plans yet
+        <div className="rounded-2xl border border-dashed border-line-strong p-8 text-center">
+          <p className="text-sm font-medium text-ink">No plans yet</p>
+          <p className="mt-1 text-sm text-ink-3">
+            Paste a syllabus to create your first watch plan.
           </p>
-          <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-            Paste a syllabus above to create your first minimal YouTube watch plan.
-          </p>
+          <Link href="/" className={`${btn2Cls} mt-4`}>
+            Create a plan
+          </Link>
         </div>
       ) : (
         <ul className="grid gap-3 sm:grid-cols-2">
-          {plans.map((plan) => {
+          {shown.map((plan, i) => {
             const href = plan.has_result
               ? `/plans/${plan.plan_id}`
               : `/plans/${plan.plan_id}/review`;
-            const createdLabel = formatDate(plan.created_at);
-            const budgetLabel = formatBudget(plan.budget_hours);
-
+            const created = formatDate(plan.created_at);
             return (
-              <li key={plan.plan_id}>
+              <li key={plan.plan_id} className="animate-rise" style={{ animationDelay: `${i * 40}ms` }}>
                 <Link
                   href={href}
-                  className={`${cardCls} group flex h-full flex-col justify-between gap-3 p-4 transition-all hover:border-indigo-300 hover:shadow-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-500 sm:p-5 dark:hover:border-indigo-700`}
+                  className={`${cardCls} group flex h-full flex-col justify-between gap-4 p-4 transition-[border-color,box-shadow] hover:border-accent-line hover:shadow-pop sm:p-5`}
                 >
-                  <div className="space-y-2">
-                    <div className="flex items-start justify-between gap-2.5">
-                      <h3 className="line-clamp-2 text-sm font-semibold leading-snug text-slate-900 transition-colors group-hover:text-indigo-600 dark:text-slate-50 dark:group-hover:text-indigo-400">
+                  <div className="space-y-3">
+                    <div className="flex items-start justify-between gap-3">
+                      <h3 className="line-clamp-2 text-[15px] font-semibold leading-snug text-ink group-hover:text-accent">
                         {plan.title}
                       </h3>
                       <span
                         className={`shrink-0 rounded-full border px-2 py-0.5 text-[11px] font-semibold ${
                           plan.has_result
-                            ? "border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-900/70 dark:bg-emerald-950/50 dark:text-emerald-300"
-                            : "border-slate-200 bg-slate-100 text-slate-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300"
+                            ? "border-ok-line bg-ok-soft text-ok"
+                            : "border-line-strong bg-surface-2 text-ink-3"
                         }`}
                       >
                         {plan.has_result ? "Ready" : "Draft"}
                       </span>
                     </div>
-
-                    <div className="flex flex-wrap items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400">
-                      <span className="rounded-md bg-slate-100 px-2 py-0.5 font-medium text-slate-700 dark:bg-slate-800 dark:text-slate-300">
-                        {LEVEL_LABELS[plan.level]}
-                      </span>
-                      <span className="rounded-md bg-slate-100 px-2 py-0.5 font-medium text-slate-700 dark:bg-slate-800 dark:text-slate-300">
-                        {LANGUAGE_LABELS[plan.language]}
-                      </span>
-                      {budgetLabel && (
-                        <span className="rounded-md bg-slate-100 px-2 py-0.5 font-medium text-slate-700 dark:bg-slate-800 dark:text-slate-300">
-                          {budgetLabel}
-                        </span>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className={chipCls}>{LEVEL_LABELS[plan.level]}</span>
+                      <span className={chipCls}>{LANGUAGE_LABELS[plan.language]}</span>
+                      {plan.budget_hours !== null && (
+                        <span className={chipCls}>{Math.round(plan.budget_hours * 10) / 10}h budget</span>
                       )}
                     </div>
                   </div>
-
-                  <div className="flex items-center justify-between gap-2 border-t border-slate-100 pt-2.5 text-xs dark:border-slate-800">
-                    <span className="text-slate-500 dark:text-slate-400">
-                      {createdLabel || "Saved plan"}
-                    </span>
-                    <span className="font-semibold text-indigo-600 group-hover:underline dark:text-indigo-400">
-                      {plan.has_result ? "View watch plan →" : "Review topics →"}
+                  <div className="flex items-center justify-between gap-2 text-xs">
+                    <span className="text-ink-3">{created || "Saved plan"}</span>
+                    <span className="font-semibold text-accent">
+                      {plan.has_result ? "Open results" : "Continue"}
+                      <span aria-hidden="true" className="ml-1 inline-block transition-transform group-hover:translate-x-0.5">
+                        →
+                      </span>
                     </span>
                   </div>
                 </Link>

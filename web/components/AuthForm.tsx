@@ -82,7 +82,7 @@ export function AuthForm({
   if (!configured) {
     return (
       <div className={`${cardCls} mx-auto max-w-md space-y-4 p-6 sm:p-8`}>
-        <div className="inline-flex h-10 w-10 items-center justify-center rounded-xl bg-amber-50 text-amber-700 dark:bg-amber-950/60 dark:text-amber-300">
+        <div className="inline-flex h-10 w-10 items-center justify-center rounded-xl bg-warn-soft text-warn">
           <svg aria-hidden="true" viewBox="0 0 20 20" fill="currentColor" className="h-5 w-5">
             <path
               fillRule="evenodd"
@@ -92,22 +92,22 @@ export function AuthForm({
           </svg>
         </div>
         <div className="space-y-1.5">
-          <h1 className="text-xl font-bold tracking-tight text-slate-900 dark:text-slate-50">
+          <h1 className="font-display text-2xl font-semibold tracking-tight text-ink">
             Supabase Auth is not configured
           </h1>
-          <p className="text-sm leading-relaxed text-slate-600 dark:text-slate-400">
+          <p className="text-sm leading-relaxed text-ink-2">
             Authentication is disabled because{" "}
-            <code className="rounded bg-slate-100 px-1.5 py-0.5 text-xs font-medium text-slate-800 dark:bg-slate-800 dark:text-slate-200">
+            <code className="rounded bg-surface-2 px-1.5 py-0.5 text-xs font-medium text-ink">
               NEXT_PUBLIC_SUPABASE_URL
             </code>{" "}
             and{" "}
-            <code className="rounded bg-slate-100 px-1.5 py-0.5 text-xs font-medium text-slate-800 dark:bg-slate-800 dark:text-slate-200">
+            <code className="rounded bg-surface-2 px-1.5 py-0.5 text-xs font-medium text-ink">
               NEXT_PUBLIC_SUPABASE_ANON_KEY
             </code>{" "}
             are not set in your environment.
           </p>
         </div>
-        <p className="text-xs leading-relaxed text-slate-500 dark:text-slate-400">
+        <p className="text-xs leading-relaxed text-ink-3">
           Add both variables to <code className="font-mono">web/.env.local</code> to enable sign
           in, or continue using Coverly in local unauthenticated mode.
         </p>
@@ -309,7 +309,7 @@ export function AuthForm({
   if (mode === "verify") {
     return (
       <div className={`${cardCls} mx-auto max-w-md space-y-5 p-6 sm:p-8`}>
-        <div className="inline-flex h-11 w-11 items-center justify-center rounded-xl bg-indigo-50 text-indigo-600 dark:bg-indigo-950/60 dark:text-indigo-400">
+        <div className="inline-flex h-11 w-11 items-center justify-center rounded-xl bg-accent-soft text-accent">
           <svg aria-hidden="true" viewBox="0 0 20 20" fill="currentColor" className="h-5 w-5">
             <path d="M3 4a2 2 0 0 0-2 2v1.161l8.441 4.221a1.25 1.25 0 0 0 1.118 0L19 7.162V6a2 2 0 0 0-2-2H3Z" />
             <path d="m19 8.839-7.77 3.885a2.75 2.75 0 0 1-2.46 0L1 8.839V14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V8.839Z" />
@@ -317,12 +317,12 @@ export function AuthForm({
         </div>
 
         <div className="space-y-2">
-          <h1 className="text-xl font-bold tracking-tight text-slate-900 dark:text-slate-50">
+          <h1 className="font-display text-2xl font-semibold tracking-tight text-ink">
             Check your email to verify your account
           </h1>
-          <p className="text-sm leading-relaxed text-slate-600 dark:text-slate-400">
+          <p className="text-sm leading-relaxed text-ink-2">
             We sent a verification link to{" "}
-            <span className="font-semibold text-slate-900 dark:text-slate-100">
+            <span className="font-semibold text-ink">
               {pendingVerifyEmail}
             </span>
             . Click the link in the email to activate your account and continue.
@@ -334,7 +334,7 @@ export function AuthForm({
         {notice && (
           <div
             role="status"
-            className="rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-xs font-medium text-emerald-900 dark:border-emerald-900/70 dark:bg-emerald-950/40 dark:text-emerald-200"
+            className="rounded-xl border border-ok-line bg-ok-soft px-4 py-3 text-xs font-medium text-ink"
           >
             {notice}
           </div>
@@ -350,7 +350,7 @@ export function AuthForm({
             {resendBusy && (
               <span
                 aria-hidden="true"
-                className="h-4 w-4 animate-spin rounded-full border-2 border-white/40 border-t-white"
+                className="h-4 w-4 animate-spin rounded-full border-2 border-accent-ink/30 border-t-white"
               />
             )}
             {resendBusy ? "Sending..." : "Resend verification email"}
@@ -374,7 +374,7 @@ export function AuthForm({
         <div
           role="tablist"
           aria-label="Authentication mode"
-          className="grid grid-cols-2 gap-1 rounded-xl bg-slate-100 p-1 dark:bg-slate-800/80"
+          className="grid grid-cols-2 gap-1 rounded-xl bg-surface-2 p-1"
         >
           <button
             type="button"
@@ -382,10 +382,10 @@ export function AuthForm({
             aria-selected={mode === "signin"}
             disabled={busy}
             onClick={() => switchTab("signin")}
-            className={`rounded-lg px-3 py-2 text-sm font-semibold transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-500 ${
+            className={`rounded-lg px-3 py-2 text-sm font-semibold transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent ${
               mode === "signin"
-                ? "bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-slate-50"
-                : "text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200"
+                ? "bg-surface text-ink shadow-xs"
+                : "text-ink-2 hover:text-ink"
             }`}
           >
             Sign in
@@ -396,10 +396,10 @@ export function AuthForm({
             aria-selected={mode === "signup"}
             disabled={busy}
             onClick={() => switchTab("signup")}
-            className={`rounded-lg px-3 py-2 text-sm font-semibold transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-500 ${
+            className={`rounded-lg px-3 py-2 text-sm font-semibold transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent ${
               mode === "signup"
-                ? "bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-slate-50"
-                : "text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200"
+                ? "bg-surface text-ink shadow-xs"
+                : "text-ink-2 hover:text-ink"
             }`}
           >
             Create account
@@ -408,13 +408,13 @@ export function AuthForm({
       )}
 
       <div className="space-y-1">
-        <h1 className="text-xl font-bold tracking-tight text-slate-900 dark:text-slate-50">
+        <h1 className="font-display text-2xl font-semibold tracking-tight text-ink">
           {mode === "signin" && "Welcome back"}
           {mode === "signup" && "Create your Coverly account"}
           {mode === "forgot" && "Reset your password"}
           {mode === "reset" && "Set a new password"}
         </h1>
-        <p className="text-sm text-slate-600 dark:text-slate-400">
+        <p className="text-sm text-ink-2">
           {mode === "signin" && "Sign in to build and revisit your YouTube watch plans."}
           {mode === "signup" && "Save your syllabi and watch plans across sessions."}
           {mode === "forgot" && "Enter your email and we will send you a password reset link."}
@@ -427,7 +427,7 @@ export function AuthForm({
       {notice && (
         <div
           role="status"
-          className="rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-xs font-medium text-emerald-900 dark:border-emerald-900/70 dark:bg-emerald-950/40 dark:text-emerald-200"
+          className="rounded-xl border border-ok-line bg-ok-soft px-4 py-3 text-xs font-medium text-ink"
         >
           {notice}
         </div>
@@ -436,7 +436,7 @@ export function AuthForm({
       {unverifiedEmail && (
         <div
           role="alert"
-          className="space-y-3 rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-900 dark:border-amber-900/70 dark:bg-amber-950/40 dark:text-amber-200"
+          className="space-y-3 rounded-xl border border-warn-line bg-warn-soft p-4 text-sm text-ink"
         >
           <p className="font-semibold">Email not verified yet</p>
           <p className="text-xs leading-relaxed">
@@ -458,7 +458,7 @@ export function AuthForm({
         <div className="space-y-4">
           <div
             role="status"
-            className="rounded-xl border border-emerald-200 bg-emerald-50 p-4 text-sm text-emerald-900 dark:border-emerald-900/70 dark:bg-emerald-950/40 dark:text-emerald-200"
+            className="rounded-xl border border-ok-line bg-ok-soft p-4 text-sm text-ink"
           >
             <p className="font-semibold">Reset link sent</p>
             <p className="mt-1 text-xs leading-relaxed">
@@ -479,7 +479,7 @@ export function AuthForm({
           <div className="space-y-1.5">
             <label
               htmlFor="new-password"
-              className="block text-sm font-medium text-slate-900 dark:text-slate-100"
+              className="block text-sm font-medium text-ink"
             >
               New password
             </label>
@@ -500,7 +500,7 @@ export function AuthForm({
           <div className="space-y-1.5">
             <label
               htmlFor="confirm-password"
-              className="block text-sm font-medium text-slate-900 dark:text-slate-100"
+              className="block text-sm font-medium text-ink"
             >
               Confirm new password
             </label>
@@ -518,12 +518,12 @@ export function AuthForm({
             />
           </div>
 
-          <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-slate-600 dark:text-slate-400">
+          <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-ink-2">
             <input
               type="checkbox"
               checked={showPassword}
               onChange={(e) => setShowPassword(e.target.checked)}
-              className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+              className="rounded border-line-strong text-accent focus:ring-accent"
             />
             Show password
           </label>
@@ -532,7 +532,7 @@ export function AuthForm({
             {busy && (
               <span
                 aria-hidden="true"
-                className="h-4 w-4 animate-spin rounded-full border-2 border-white/40 border-t-white"
+                className="h-4 w-4 animate-spin rounded-full border-2 border-accent-ink/30 border-t-white"
               />
             )}
             {busy ? "Updating password..." : "Update password"}
@@ -553,7 +553,7 @@ export function AuthForm({
           <div className="space-y-1.5">
             <label
               htmlFor="auth-email"
-              className="block text-sm font-medium text-slate-900 dark:text-slate-100"
+              className="block text-sm font-medium text-ink"
             >
               Email
             </label>
@@ -575,7 +575,7 @@ export function AuthForm({
               <div className="flex items-center justify-between gap-2">
                 <label
                   htmlFor="auth-password"
-                  className="block text-sm font-medium text-slate-900 dark:text-slate-100"
+                  className="block text-sm font-medium text-ink"
                 >
                   Password
                 </label>
@@ -584,7 +584,7 @@ export function AuthForm({
                     type="button"
                     disabled={busy}
                     onClick={() => switchTab("forgot")}
-                    className="text-xs font-medium text-indigo-600 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-500 dark:text-indigo-400"
+                    className="text-xs font-medium text-accent hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
                   >
                     Forgot password?
                   </button>
@@ -608,7 +608,7 @@ export function AuthForm({
                   disabled={busy}
                   onClick={() => setShowPassword((prev) => !prev)}
                   aria-label={showPassword ? "Hide password" : "Show password"}
-                  className="absolute inset-y-0 right-2 my-1 rounded px-2 text-xs font-medium text-slate-500 hover:text-slate-800 focus-visible:outline-2 focus-visible:outline-indigo-500 dark:text-slate-400 dark:hover:text-slate-200"
+                  className="absolute inset-y-0 right-2 my-1 rounded px-2 text-xs font-medium text-ink-3 hover:text-ink focus-visible:outline-2 focus-visible:outline-accent"
                 >
                   {showPassword ? "Hide" : "Show"}
                 </button>
@@ -620,7 +620,7 @@ export function AuthForm({
             {busy && (
               <span
                 aria-hidden="true"
-                className="h-4 w-4 animate-spin rounded-full border-2 border-white/40 border-t-white"
+                className="h-4 w-4 animate-spin rounded-full border-2 border-accent-ink/30 border-t-white"
               />
             )}
             {mode === "signin" && (busy ? "Signing in..." : "Sign in")}

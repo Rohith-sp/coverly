@@ -1,16 +1,21 @@
 "use client";
 
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import {
-  MAX_TOPICS,
-  runPlan,
-  updateTopics,
-  type PlanOut,
-} from "@/lib/api";
+import { MAX_TOPICS, runPlan, updateTopics, type PlanOut } from "@/lib/api";
 import { ErrorBox } from "@/components/ErrorBox";
-import { btn2Cls, btnCls, btnDangerGhostCls, cardCls, inputCls } from "@/components/ui";
+import {
+  btn2Cls,
+  btnCls,
+  btnDangerGhostCls,
+  btnGhostCls,
+  cardCls,
+  chipCls,
+  h1Cls,
+  iconBtnCls,
+  inputCls,
+} from "@/components/ui";
 
 interface TopicDraft {
   uid: string;
@@ -25,9 +30,9 @@ interface ModuleDraft {
 }
 
 const LEVEL_LABELS: Record<PlanOut["level"], string> = {
-  beginner: "Beginner (Depth 1)",
-  interview: "Interview (Depth 2)",
-  deep: "Deep (Depth 3)",
+  beginner: "Beginner · depth 1",
+  interview: "Interview · depth 2",
+  deep: "Deep · depth 3",
 };
 
 const LANG_LABELS: Record<PlanOut["language"], string> = {
@@ -38,22 +43,39 @@ const LANG_LABELS: Record<PlanOut["language"], string> = {
 
 function toDraftModules(plan: PlanOut): ModuleDraft[] {
   return plan.modules.map((m, i) => ({
-    uid: `mod-${i}`,
+    uid: `m${i}`,
     name: m.name,
-    topics: m.topics.map((t, k) => ({
-      uid: `top-${i}-${k}`,
-      topic_id: t.topic_id,
-      name: t.name,
-    })),
+    topics: m.topics.map((t, k) => ({ uid: `t${i}-${k}`, topic_id: t.topic_id, name: t.name })),
   }));
 }
+
+function move<T>(list: T[], from: number, to: number): T[] {
+  if (to < 0 || to >= list.length) return list;
+  const next = list.slice();
+  const [item] = next.splice(from, 1);
+  next.splice(to, 0, item);
+  return next;
+}
+
+const Chevron = ({ down }: { down?: boolean }) => (
+  <svg aria-hidden="true" viewBox="0 0 20 20" fill="currentColor" className={`h-4 w-4 ${down ? "rotate-180" : ""}`}>
+    <path fillRule="evenodd" d="M14.77 12.79a.75.75 0 0 1-1.06-.02L10 8.83l-3.71 3.94a.75.75 0 1 1-1.08-1.04l4.25-4.5a.75.75 0 0 1 1.08 0l4.25 4.5a.75.75 0 0 1-.02 1.06Z" clipRule="evenodd" />
+  </svg>
+);
+
+const Trash = () => (
+  <svg aria-hidden="true" viewBox="0 0 20 20" fill="currentColor" className="h-4 w-4">
+    <path fillRule="evenodd" d="M8.75 1A2.75 2.75 0 0 0 6 3.75v.44c-.8.1-1.6.22-2.38.36a.75.75 0 1 0 .26 1.48l.15-.02.7 9.9A2.75 2.75 0 0 0 7.48 18h5.04a2.75 2.75 0 0 0 2.75-2.09l.7-9.9.15.02a.75.75 0 1 0 .26-1.48A32 32 0 0 0 14 4.19v-.44A2.75 2.75 0 0 0 11.25 1h-2.5ZM7.5 3.75c0-.69.56-1.25 1.25-1.25h2.5c.69 0 1.25.56 1.25 1.25v.31a32 32 0 0 0-5 0v-.31Z" clipRule="evenodd" />
+  </svg>
+);
 
 export function ReviewEditor({ plan }: { plan: PlanOut }) {
   const router = useRouter();
   const nextUidRef = useRef(0);
+  const pendingFocus = useRef<string | null>(null);
   const nextUid = (prefix: string) => {
     nextUidRef.current += 1;
-    return `${prefix}-${nextUidRef.current}`;
+    return `new-${prefix}${nextUidRef.current}`;
   };
 
   const [modules, setModules] = useState<ModuleDraft[]>(() => toDraftModules(plan));
@@ -67,7 +89,6 @@ export function ReviewEditor({ plan }: { plan: PlanOut }) {
   const valid =
     !over &&
     total > 0 &&
-    modules.length > 0 &&
     modules.every(
       (m) =>
         m.name.trim().length > 0 &&
@@ -75,14 +96,49 @@ export function ReviewEditor({ plan }: { plan: PlanOut }) {
         m.topics.every((t) => t.name.trim().length > 0),
     );
 
-  function mutateModules(updater: (prev: ModuleDraft[]) => ModuleDraft[]) {
+  // Warn before leaving with unsaved edits.
+  useEffect(() => {
+    if (!dirty || busy) return;
+    const handler = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+    };
+    window.addEventListener("beforeunload", handler);
+    return () => window.removeEventListener("beforeunload", handler);
+  }, [dirty, busy]);
+
+  function mutate(updater: (prev: ModuleDraft[]) => ModuleDraft[]) {
     setModules(updater);
     setDirty(true);
     setError(null);
   }
 
   function updateModule(uid: string, fn: (m: ModuleDraft) => ModuleDraft) {
-    mutateModules((prev) => prev.map((m) => (m.uid === uid ? fn(m) : m)));
+    mutate((prev) => prev.map((m) => (m.uid === uid ? fn(m) : m)));
+  }
+
+  function addTopic(modUid: string, atIndex?: number) {
+    if (total >= MAX_TOPICS) return;
+    const uid = nextUid("t");
+    pendingFocus.current = uid;
+    updateModule(modUid, (m) => {
+      const topics = m.topics.slice();
+      topics.splice(atIndex ?? topics.length, 0, { uid, topic_id: null, name: "" });
+      return { ...m, topics };
+    });
+  }
+
+  function addModule() {
+    if (total >= MAX_TOPICS) return;
+    const topicUid = nextUid("t");
+    pendingFocus.current = topicUid;
+    mutate((prev) => [
+      ...prev,
+      {
+        uid: nextUid("m"),
+        name: `Module ${prev.length + 1}`,
+        topics: [{ uid: topicUid, topic_id: null, name: "" }],
+      },
+    ]);
   }
 
   async function onFind() {
@@ -94,10 +150,7 @@ export function ReviewEditor({ plan }: { plan: PlanOut }) {
         await updateTopics(plan.plan_id, {
           modules: modules.map((m) => ({
             name: m.name.trim(),
-            topics: m.topics.map((t) => ({
-              topic_id: t.topic_id ?? null,
-              name: t.name.trim(),
-            })),
+            topics: m.topics.map((t) => ({ topic_id: t.topic_id ?? null, name: t.name.trim() })),
           })),
         });
         setDirty(false);
@@ -110,249 +163,253 @@ export function ReviewEditor({ plan }: { plan: PlanOut }) {
     }
   }
 
+  const invalidCls = "border-bad hover:border-bad";
+
   return (
     <div className="space-y-6">
-      <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
-        <div className="space-y-1.5">
-          <h1 className="text-2xl font-bold tracking-tight text-slate-900 dark:text-slate-50">
-            {plan.title}
-          </h1>
-          <div className="flex flex-wrap items-center gap-2 text-xs font-medium">
-            <span className="rounded-full bg-indigo-50 px-2.5 py-1 text-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-300">
-              {LEVEL_LABELS[plan.level]}
-            </span>
-            <span className="rounded-full bg-slate-100 px-2.5 py-1 text-slate-700 dark:bg-slate-800 dark:text-slate-300">
-              {LANG_LABELS[plan.language]}
-            </span>
-            {plan.budget_hours !== null && (
-              <span className="rounded-full bg-amber-50 px-2.5 py-1 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300">
-                Budget: {plan.budget_hours}h
-              </span>
-            )}
-          </div>
-        </div>
-        <Link href="/" className={btn2Cls}>
-          ← New plan
-        </Link>
-      </div>
-
-      <div className={`${cardCls} p-4`}>
-        <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-sm">
-          <span className="font-medium text-slate-700 dark:text-slate-300">
-            Topics in plan
+      <div className="space-y-3">
+        <h1 className={h1Cls}>{plan.title}</h1>
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span className={`${chipCls} border-accent-line bg-accent-soft text-accent`}>
+            {LEVEL_LABELS[plan.level]}
           </span>
-          <span
-            aria-live="polite"
-            className={`font-semibold tabular-nums ${
-              over
-                ? "text-rose-600 dark:text-rose-400"
-                : "text-slate-900 dark:text-slate-100"
-            }`}
-          >
-            {total} / {MAX_TOPICS} topics
-            {over ? " — remove topics to continue" : ""}
-          </span>
+          <span className={chipCls}>{LANG_LABELS[plan.language]}</span>
+          {plan.budget_hours !== null && <span className={chipCls}>{plan.budget_hours}h budget</span>}
         </div>
-        <div
-          role="progressbar"
-          aria-valuenow={total}
-          aria-valuemin={0}
-          aria-valuemax={MAX_TOPICS}
-          aria-label="Topic count limit"
-          className="h-2 w-full overflow-hidden rounded-full bg-slate-100 dark:bg-slate-800"
-        >
-          <div
-            className={`h-full transition-all duration-300 ${
-              over ? "bg-rose-500" : total > 0 ? "bg-emerald-500" : "bg-slate-300"
-            }`}
-            style={{ width: `${pct}%` }}
-          />
-        </div>
+        <p className="max-w-2xl text-sm leading-relaxed text-ink-2">
+          This is what Coverly will search for. Rename, reorder, add or remove topics. Each topic
+          is checked against video transcripts, so specific names work best.
+        </p>
       </div>
 
       {modules.length === 0 ? (
-        <div className={`${cardCls} space-y-3 p-8 text-center`}>
-          <p className="text-sm font-medium text-slate-900 dark:text-slate-100">
-            No modules left in this plan
-          </p>
-          <p className="text-xs text-slate-500 dark:text-slate-400">
-            Add at least one module with one topic before searching YouTube.
-          </p>
-          <button
-            type="button"
-            disabled={busy}
-            className={btn2Cls}
-            onClick={() =>
-              mutateModules(() => [
-                {
-                  uid: nextUid("mod"),
-                  name: "Module 1",
-                  topics: [{ uid: nextUid("top"), topic_id: null, name: "" }],
-                },
-              ])
-            }
-          >
+        <div className={`${cardCls} space-y-3 p-10 text-center`}>
+          <p className="font-display text-lg font-semibold text-ink">No modules left</p>
+          <p className="text-sm text-ink-3">Add a module with at least one topic to continue.</p>
+          <button type="button" disabled={busy} className={btn2Cls} onClick={addModule}>
             + Add module
           </button>
         </div>
       ) : (
-        <div className="space-y-4">
+        <ol className="space-y-4">
           {modules.map((mod, modIndex) => {
             const modEmpty = mod.name.trim() === "";
             return (
-              <section key={mod.uid} className={`${cardCls} p-4 sm:p-5`}>
-                <div className="mb-3 flex flex-wrap items-center gap-2">
-                  <span className="inline-flex h-6 min-w-6 items-center justify-center rounded-md bg-slate-100 px-1.5 text-xs font-semibold text-slate-600 dark:bg-slate-800 dark:text-slate-300">
+              <li key={mod.uid} className={`${cardCls} animate-fade overflow-hidden`}>
+                <div className="flex items-center gap-2 border-b border-line bg-surface-2/60 px-3 py-2.5 sm:px-4">
+                  <span
+                    aria-hidden="true"
+                    className="flex h-6 min-w-6 items-center justify-center rounded-md bg-ink px-1.5 text-xs font-semibold text-bg"
+                  >
                     {modIndex + 1}
                   </span>
-                  <div className="min-w-0 flex-1">
-                    <input
-                      aria-label={`Module ${modIndex + 1} name`}
-                      value={mod.name}
-                      disabled={busy}
-                      maxLength={200}
-                      placeholder="Module name"
-                      onChange={(e) =>
-                        updateModule(mod.uid, (curr) => ({ ...curr, name: e.target.value }))
+                  <input
+                    aria-label={`Module ${modIndex + 1} name`}
+                    value={mod.name}
+                    disabled={busy}
+                    maxLength={200}
+                    placeholder="Module name"
+                    onChange={(e) => updateModule(mod.uid, (c) => ({ ...c, name: e.target.value }))}
+                    ref={(el) => {
+                      if (el && pendingFocus.current === mod.uid) {
+                        el.focus();
+                        pendingFocus.current = null;
                       }
-                      className={`${inputCls} font-semibold ${
-                        modEmpty ? "border-rose-400 dark:border-rose-500" : ""
-                      }`}
-                    />
-                  </div>
+                    }}
+                    className={`${inputCls} min-w-0 flex-1 border-transparent bg-transparent px-2 py-1.5 font-display text-base font-semibold hover:border-line-strong focus-visible:bg-surface ${modEmpty ? invalidCls : ""}`}
+                  />
+                  <button
+                    type="button"
+                    disabled={busy || modIndex === 0}
+                    aria-label={`Move module ${modIndex + 1} up`}
+                    className={iconBtnCls}
+                    onClick={() => mutate((p) => move(p, modIndex, modIndex - 1))}
+                  >
+                    <Chevron />
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy || modIndex === modules.length - 1}
+                    aria-label={`Move module ${modIndex + 1} down`}
+                    className={iconBtnCls}
+                    onClick={() => mutate((p) => move(p, modIndex, modIndex + 1))}
+                  >
+                    <Chevron down />
+                  </button>
                   <button
                     type="button"
                     disabled={busy}
+                    aria-label={`Delete module ${mod.name || modIndex + 1}`}
                     className={btnDangerGhostCls}
-                    onClick={() =>
-                      mutateModules((prev) => prev.filter((item) => item.uid !== mod.uid))
-                    }
+                    onClick={() => mutate((p) => p.filter((m) => m.uid !== mod.uid))}
                   >
-                    Delete module
+                    <Trash />
                   </button>
                 </div>
 
-                {mod.topics.length === 0 ? (
-                  <p className="mb-3 rounded-lg border border-dashed border-slate-200 px-3 py-2 text-xs text-slate-500 dark:border-slate-800 dark:text-slate-400">
-                    This module has no topics. Add a topic below or delete the module.
-                  </p>
-                ) : (
-                  <ul className="mb-3 space-y-2 border-l-2 border-slate-100 pl-3 sm:pl-4 dark:border-slate-800">
-                    {mod.topics.map((topic, topicIndex) => {
+                <div className="space-y-1 p-3 sm:p-4">
+                  {mod.topics.length === 0 && (
+                    <p className="rounded-lg border border-dashed border-line-strong px-3 py-2 text-xs text-ink-3">
+                      No topics yet. Add one below or delete this module.
+                    </p>
+                  )}
+                  <ul className="space-y-1.5">
+                    {mod.topics.map((topic, ti) => {
                       const topicEmpty = topic.name.trim() === "";
                       return (
-                        <li key={topic.uid} className="flex items-center gap-2">
+                        <li key={topic.uid} className="group flex items-center gap-1.5">
+                          <span aria-hidden="true" className="w-5 shrink-0 text-right text-xs tabular-nums text-ink-3">
+                            {ti + 1}
+                          </span>
                           <input
-                            aria-label={`Topic ${topicIndex + 1} in module ${modIndex + 1}`}
+                            aria-label={`Topic ${ti + 1} in module ${modIndex + 1}`}
                             value={topic.name}
                             disabled={busy}
                             maxLength={200}
                             placeholder="Topic name"
+                            ref={(el) => {
+                              if (el && pendingFocus.current === topic.uid) {
+                                el.focus();
+                                pendingFocus.current = null;
+                              }
+                            }}
                             onChange={(e) => {
                               const nextName = e.target.value;
-                              updateModule(mod.uid, (curr) => ({
-                                ...curr,
-                                topics: curr.topics.map((t) =>
+                              updateModule(mod.uid, (c) => ({
+                                ...c,
+                                topics: c.topics.map((t) =>
                                   t.uid === topic.uid
-                                    ? {
-                                        ...t,
-                                        name: nextName,
-                                        // Clear stale slug when renamed so tagging isn't biased.
-                                        topic_id: nextName !== t.name ? null : t.topic_id,
-                                      }
+                                    ? { ...t, name: nextName, topic_id: nextName !== t.name ? null : t.topic_id }
                                     : t,
                                 ),
                               }));
                             }}
-                            className={`${inputCls} ${
-                              topicEmpty ? "border-rose-400 dark:border-rose-500" : ""
-                            }`}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter") {
+                                e.preventDefault();
+                                addTopic(mod.uid, ti + 1);
+                              } else if (e.key === "Backspace" && topic.name === "" && mod.topics.length > 1) {
+                                e.preventDefault();
+                                const prev = mod.topics[ti - 1] ?? mod.topics[ti + 1];
+                                pendingFocus.current = prev?.uid ?? null;
+                                updateModule(mod.uid, (c) => ({
+                                  ...c,
+                                  topics: c.topics.filter((t) => t.uid !== topic.uid),
+                                }));
+                              }
+                            }}
+                            className={`${inputCls} py-2 ${topicEmpty ? invalidCls : ""}`}
                           />
-                          <button
-                            type="button"
-                            disabled={busy}
-                            aria-label={`Delete topic ${topic.name || topicIndex + 1}`}
-                            className={btnDangerGhostCls}
-                            onClick={() =>
-                              updateModule(mod.uid, (curr) => ({
-                                ...curr,
-                                topics: curr.topics.filter((t) => t.uid !== topic.uid),
-                              }))
-                            }
-                          >
-                            Remove
-                          </button>
+                          <div className="flex shrink-0 items-center sm:opacity-0 sm:transition-opacity sm:group-focus-within:opacity-100 sm:group-hover:opacity-100">
+                            <button
+                              type="button"
+                              disabled={busy || ti === 0}
+                              aria-label={`Move topic ${topic.name || ti + 1} up`}
+                              className={iconBtnCls}
+                              onClick={() =>
+                                updateModule(mod.uid, (c) => ({ ...c, topics: move(c.topics, ti, ti - 1) }))
+                              }
+                            >
+                              <Chevron />
+                            </button>
+                            <button
+                              type="button"
+                              disabled={busy || ti === mod.topics.length - 1}
+                              aria-label={`Move topic ${topic.name || ti + 1} down`}
+                              className={iconBtnCls}
+                              onClick={() =>
+                                updateModule(mod.uid, (c) => ({ ...c, topics: move(c.topics, ti, ti + 1) }))
+                              }
+                            >
+                              <Chevron down />
+                            </button>
+                            <button
+                              type="button"
+                              disabled={busy}
+                              aria-label={`Remove topic ${topic.name || ti + 1}`}
+                              className={`${btnDangerGhostCls} p-1.5`}
+                              onClick={() =>
+                                updateModule(mod.uid, (c) => ({
+                                  ...c,
+                                  topics: c.topics.filter((t) => t.uid !== topic.uid),
+                                }))
+                              }
+                            >
+                              <Trash />
+                            </button>
+                          </div>
                         </li>
                       );
                     })}
                   </ul>
-                )}
-
-                <button
-                  type="button"
-                  disabled={busy || total >= MAX_TOPICS}
-                  className={`${btn2Cls} px-2.5 py-1.5 text-xs`}
-                  onClick={() =>
-                    updateModule(mod.uid, (curr) => ({
-                      ...curr,
-                      topics: [
-                        ...curr.topics,
-                        { uid: nextUid("top"), topic_id: null, name: "" },
-                      ],
-                    }))
-                  }
-                >
-                  + Add topic
-                </button>
-              </section>
+                  <button
+                    type="button"
+                    disabled={busy || total >= MAX_TOPICS}
+                    className={`${btnGhostCls} ml-6 text-xs text-accent`}
+                    onClick={() => addTopic(mod.uid)}
+                  >
+                    + Add topic
+                  </button>
+                </div>
+              </li>
             );
           })}
-        </div>
+        </ol>
       )}
 
       {error && <ErrorBox message={error} />}
 
-      <div className="flex flex-col gap-3 border-t border-slate-200 pt-5 sm:flex-row sm:items-center sm:justify-between dark:border-slate-800">
-        <button
-          type="button"
-          disabled={busy || total >= MAX_TOPICS}
-          className={btn2Cls}
-          onClick={() =>
-            mutateModules((prev) => [
-              ...prev,
-              {
-                uid: nextUid("mod"),
-                name: `Module ${prev.length + 1}`,
-                topics: [{ uid: nextUid("top"), topic_id: null, name: "" }],
-              },
-            ])
-          }
-        >
-          + Add module
-        </button>
-
-        <div className="flex flex-col items-start gap-2 sm:items-end">
-          <button
-            type="button"
-            disabled={!valid || busy}
-            onClick={onFind}
-            className={btnCls}
-          >
+      {/* Sticky action bar keeps the primary action reachable on long trees. */}
+      <div className="sticky bottom-3 z-20 flex flex-col gap-3 rounded-2xl border border-line-strong bg-surface/95 p-3 shadow-pop backdrop-blur sm:flex-row sm:items-center sm:justify-between sm:p-4">
+        <div className="flex min-w-0 flex-1 items-center gap-4">
+          <div className="min-w-0 flex-1 sm:max-w-[16rem]">
+            <div className="mb-1.5 flex items-baseline justify-between text-xs">
+              <span aria-live="polite" className={`font-semibold tabular-nums ${over ? "text-bad" : "text-ink"}`}>
+                {total} / {MAX_TOPICS} topics
+              </span>
+              <span className="text-ink-3">
+                {over ? "Remove some" : dirty ? "Unsaved edits" : "Up to date"}
+              </span>
+            </div>
+            <div
+              role="progressbar"
+              aria-valuenow={total}
+              aria-valuemin={0}
+              aria-valuemax={MAX_TOPICS}
+              aria-label="Topic count"
+              className="h-1.5 w-full overflow-hidden rounded-full bg-surface-2"
+            >
+              <div
+                className={`h-full rounded-full transition-[width] duration-300 ${over ? "bg-bad" : "bg-ok"}`}
+                style={{ width: `${pct}%` }}
+              />
+            </div>
+          </div>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <button type="button" disabled={busy || total >= MAX_TOPICS} className={btn2Cls} onClick={addModule}>
+            + Module
+          </button>
+          <Link href="/" className={`${btnGhostCls} ${busy ? "pointer-events-none opacity-50" : ""}`}>
+            Cancel
+          </Link>
+          <button type="button" disabled={!valid || busy} onClick={onFind} className={btnCls}>
             {busy && (
               <span
                 aria-hidden="true"
-                className="h-4 w-4 animate-spin rounded-full border-2 border-white/40 border-t-white"
+                className="h-4 w-4 animate-spin rounded-full border-2 border-accent-ink/30 border-t-accent-ink"
               />
             )}
-            {busy ? "Starting video search..." : "Find videos →"}
+            {busy ? "Starting search..." : "Find videos"}
+            {!busy && <span aria-hidden="true">→</span>}
           </button>
-          {!valid && !over && (
-            <p className="text-xs text-slate-500 dark:text-slate-400">
-              Every module needs a name and at least one named topic.
-            </p>
-          )}
         </div>
       </div>
+      {!valid && !over && (
+        <p className="-mt-3 text-center text-xs text-ink-3">
+          Every module needs a name and at least one named topic.
+        </p>
+      )}
     </div>
   );
 }

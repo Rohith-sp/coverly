@@ -3,22 +3,29 @@ import type { ReactNode } from "react";
 export function ErrorBox({
   title,
   message,
+  tone = "error",
   children,
 }: {
   title?: string;
   message: string;
+  tone?: "error" | "warn";
   children?: ReactNode;
 }) {
+  const warn = tone === "warn";
   return (
     <div
-      role="alert"
-      className="flex items-start gap-3 rounded-xl border border-rose-200 bg-rose-50/90 p-4 text-sm text-rose-900 dark:border-rose-900/70 dark:bg-rose-950/50 dark:text-rose-200"
+      role={warn ? "status" : "alert"}
+      className={`flex items-start gap-3 rounded-2xl border p-4 text-sm ${
+        warn
+          ? "border-warn-line bg-warn-soft text-ink"
+          : "border-bad-line bg-bad-soft text-ink"
+      }`}
     >
       <svg
         aria-hidden="true"
         viewBox="0 0 20 20"
         fill="currentColor"
-        className="mt-0.5 h-5 w-5 shrink-0 text-rose-600 dark:text-rose-400"
+        className={`mt-0.5 h-5 w-5 shrink-0 ${warn ? "text-warn" : "text-bad"}`}
       >
         <path
           fillRule="evenodd"
@@ -28,8 +35,8 @@ export function ErrorBox({
       </svg>
       <div className="min-w-0 flex-1 space-y-2">
         {title && <p className="font-semibold">{title}</p>}
-        <p className="leading-relaxed">{message}</p>
-        {children && <div className="flex flex-wrap items-center gap-3 pt-1">{children}</div>}
+        <p className="leading-relaxed text-ink-2">{message}</p>
+        {children && <div className="flex flex-wrap items-center gap-2.5 pt-1">{children}</div>}
       </div>
     </div>
   );

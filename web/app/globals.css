@@ -1,24 +1,216 @@
 @import "tailwindcss";
 
+/* Design tokens. Light = warm paper, dark = warm charcoal. Swapped by prefers-color-scheme. */
 :root {
-  --background: #f8fafc;
-  --foreground: #0f172a;
-}
-
-@theme inline {
-  --color-background: var(--background);
-  --color-foreground: var(--foreground);
+  color-scheme: light dark;
+  --bg: #f7f5f0;
+  --surface: #ffffff;
+  --surface-2: #f1eee7;
+  --line: #e4dfd3;
+  --line-strong: #cdc6b6;
+  --ink: #1b1a17;
+  --ink-2: #4a463e;
+  --ink-3: #6b665b;
+  --accent: #c2410c;
+  --accent-hover: #9a3412;
+  --accent-ink: #ffffff;
+  --accent-soft: #fdeee4;
+  --accent-line: #f3c7ab;
+  --ok: #15803d;
+  --ok-soft: #e7f4ea;
+  --ok-line: #b9dfc2;
+  --warn: #92600a;
+  --warn-soft: #fbf1d9;
+  --warn-line: #ecd596;
+  --bad: #b91c1c;
+  --bad-soft: #fceaea;
+  --bad-line: #f1bcbc;
+  --info: #1d4ed8;
+  --info-soft: #e8eefc;
+  --info-line: #bccaf3;
+  --glow: rgb(194 65 12 / 0.07);
+  --shadow-1: 0 1px 2px rgb(40 30 10 / 0.05), 0 6px 20px -12px rgb(40 30 10 / 0.12);
+  --shadow-2: 0 2px 4px rgb(40 30 10 / 0.06), 0 18px 40px -16px rgb(40 30 10 / 0.2);
 }
 
 @media (prefers-color-scheme: dark) {
   :root {
-    --background: #090d16;
-    --foreground: #f1f5f9;
+    --bg: #100f0d;
+    --surface: #1a1815;
+    --surface-2: #23201c;
+    --line: #302c26;
+    --line-strong: #463f35;
+    --ink: #f3efe6;
+    --ink-2: #cbc5b8;
+    --ink-3: #9c9587;
+    --accent: #fb8a4c;
+    --accent-hover: #fda26e;
+    --accent-ink: #1a0e06;
+    --accent-soft: #2b1a10;
+    --accent-line: #5c3519;
+    --ok: #4ade80;
+    --ok-soft: #12261a;
+    --ok-line: #1f4a2c;
+    --warn: #f5c542;
+    --warn-soft: #2a2410;
+    --warn-line: #5a4a14;
+    --bad: #f87171;
+    --bad-soft: #2d1514;
+    --bad-line: #6b2623;
+    --info: #8fb0ff;
+    --info-soft: #141d33;
+    --info-line: #2c3f73;
+    --glow: rgb(251 138 76 / 0.08);
+    --shadow-1: 0 1px 2px rgb(0 0 0 / 0.4), 0 6px 20px -12px rgb(0 0 0 / 0.6);
+    --shadow-2: 0 2px 4px rgb(0 0 0 / 0.5), 0 18px 40px -16px rgb(0 0 0 / 0.7);
   }
 }
 
+@theme inline {
+  --color-bg: var(--bg);
+  --color-surface: var(--surface);
+  --color-surface-2: var(--surface-2);
+  --color-line: var(--line);
+  --color-line-strong: var(--line-strong);
+  --color-ink: var(--ink);
+  --color-ink-2: var(--ink-2);
+  --color-ink-3: var(--ink-3);
+  --color-accent: var(--accent);
+  --color-accent-hover: var(--accent-hover);
+  --color-accent-ink: var(--accent-ink);
+  --color-accent-soft: var(--accent-soft);
+  --color-accent-line: var(--accent-line);
+  --color-ok: var(--ok);
+  --color-ok-soft: var(--ok-soft);
+  --color-ok-line: var(--ok-line);
+  --color-warn: var(--warn);
+  --color-warn-soft: var(--warn-soft);
+  --color-warn-line: var(--warn-line);
+  --color-bad: var(--bad);
+  --color-bad-soft: var(--bad-soft);
+  --color-bad-line: var(--bad-line);
+  --color-info: var(--info);
+  --color-info-soft: var(--info-soft);
+  --color-info-line: var(--info-line);
+  --shadow-card: var(--shadow-1);
+  --shadow-pop: var(--shadow-2);
+  --font-sans: "Inter", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", sans-serif;
+  --font-display: "Iowan Old Style", "Palatino Linotype", Palatino, "Source Serif 4", Charter, Georgia, "DejaVu Serif", serif;
+  --font-mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
+  --animate-rise: rise 0.45s cubic-bezier(0.2, 0.7, 0.2, 1) both;
+  --animate-fade: fade 0.3s ease both;
+  --animate-shimmer: shimmer 1.6s linear infinite;
+  --animate-stripes: stripes 1s linear infinite;
+  --animate-beat: beat 1.4s ease-in-out infinite;
+}
+
+@keyframes rise {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+@keyframes fade {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+@keyframes shimmer {
+  from {
+    background-position: 200% 0;
+  }
+  to {
+    background-position: -200% 0;
+  }
+}
+@keyframes stripes {
+  from {
+    background-position: 0 0;
+  }
+  to {
+    background-position: 28px 0;
+  }
+}
+@keyframes beat {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.45;
+    transform: scale(0.8);
+  }
+}
+
+html {
+  background: var(--bg);
+  -webkit-text-size-adjust: 100%;
+}
+
 body {
-  background: var(--background);
-  color: var(--foreground);
-  font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  background:
+    radial-gradient(60rem 28rem at 50% -8rem, var(--glow), transparent 70%),
+    var(--bg);
+  color: var(--ink);
+  font-family: var(--font-sans);
+  font-feature-settings: "cv11", "ss01";
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+}
+
+::selection {
+  background: var(--accent);
+  color: var(--accent-ink);
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: 6px;
+}
+
+/* Skeleton shimmer block. */
+.skeleton {
+  background: linear-gradient(90deg, var(--surface-2) 30%, var(--line) 50%, var(--surface-2) 70%);
+  background-size: 200% 100%;
+  animation: var(--animate-shimmer);
+  border-radius: 8px;
+}
+
+/* Moving stripes on an active progress fill. */
+.bar-active {
+  background-image: repeating-linear-gradient(
+    115deg,
+    rgb(255 255 255 / 0.22) 0 8px,
+    transparent 8px 16px
+  );
+  background-size: 28px 100%;
+  animation: var(--animate-stripes);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+@media print {
+  header,
+  footer,
+  .no-print {
+    display: none !important;
+  }
 }

@@ -1,23 +1,29 @@
 "use client";
 
-import { Suspense, useEffect, useState } from "react";
+import { Suspense, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useParams, useRouter, useSearchParams } from "next/navigation";
 import { ApiError, getJob, type JobOut, type JobStatus } from "@/lib/api";
 import { ErrorBox } from "@/components/ErrorBox";
 import { Loading } from "@/components/Loading";
 import { StepIndicator } from "@/components/StepIndicator";
-import { btn2Cls, btnCls, cardCls } from "@/components/ui";
+import { btn2Cls, btnCls, cardCls, h1Cls } from "@/components/ui";
 
 const STAGES: ReadonlyArray<{ status: JobStatus; label: string; hint: string }> = [
-  { status: "queued", label: "Queued", hint: "Waiting to start" },
-  { status: "searching", label: "Searching", hint: "Finding YouTube candidates" },
-  { status: "fetching", label: "Fetching", hint: "Reading captions & chapters" },
-  { status: "tagging", label: "Tagging", hint: "Scoring topic depth" },
-  { status: "optimizing", label: "Optimizing", hint: "Computing shortest watch plan" },
+  { status: "queued", label: "Queued", hint: "Waiting for a free worker." },
+  { status: "searching", label: "Searching", hint: "Finding candidate videos for each topic." },
+  { status: "fetching", label: "Reading", hint: "Fetching transcripts and chapter markers." },
+  { status: "tagging", label: "Matching", hint: "Checking which topics each segment really covers, and how deeply." },
+  { status: "optimizing", label: "Optimizing", hint: "Choosing the fewest ranges that cover everything." },
 ];
 
-const BASE_POLL_MS = 2000;
+function fmtClock(totalSeconds: number): string {
+  const s = Math.max(0, Math.floor(totalSeconds));
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+}
+
+const BASE_POLL_MS = 1500;
+const MAX_IDLE_POLL_MS = 5000;
 const MAX_BACKOFF_MS = 16000;
 const MAX_CONSECUTIVE_ERRORS = 5;
 
@@ -29,7 +35,7 @@ function RecoveryActions({
   onRetry?: () => void;
 }) {
   return (
-    <div className="flex flex-wrap items-center gap-3 pt-1">
+    <div className="flex flex-wrap items-center gap-2.5 pt-1">
       {onRetry && (
         <button type="button" onClick={onRetry} className={btnCls}>
           Retry polling
@@ -54,6 +60,19 @@ function RunProgress() {
   const [transientError, setTransientError] = useState<string | null>(null);
   const [fatalError, setFatalError] = useState<string | null>(null);
   const [retryEpoch, setRetryEpoch] = useState(0);
+  const [elapsed, setElapsed] = useState(0);
+  const startedAt = useRef<number | null>(null);
+  const finished = data?.status === "done" || data?.status === "failed";
+
+  // Elapsed clock; stops when the job ends.
+  useEffect(() => {
+    if (!job || finished) return;
+    if (startedAt.current === null) startedAt.current = Date.now();
+    const t = setInterval(() => {
+      setElapsed((Date.now() - (startedAt.current ?? Date.now())) / 1000);
+    }, 1000);
+    return () => clearInterval(t);
+  }, [job, finished]);
 
   useEffect(() => {
     if (!job) return;
@@ -65,6 +84,8 @@ function RunProgress() {
     let controller: AbortController | null = null;
     let consecutiveErrors = 0;
     let prefetched = false;
+    let idleTicks = 0;
+    let last = "";
 
     const clearTimer = () => {
       if (timer !== undefined) {
@@ -91,6 +112,9 @@ function RunProgress() {
         if (!alive) return;
 
         consecutiveErrors = 0;
+        const sig = `${j.status}|${j.progress}|${j.message}`;
+        idleTicks = sig === last ? idleTicks + 1 : 0;
+        last = sig;
         setData(j);
         setTransientError(null);
         setFatalError(null);
@@ -102,7 +126,7 @@ function RunProgress() {
 
         if (j.status === "done") {
           stopped = true;
-          router.push(`/plans/${id}`);
+          router.replace(`/plans/${id}`);
           return;
         }
 
@@ -111,7 +135,7 @@ function RunProgress() {
           return;
         }
 
-        scheduleNext(BASE_POLL_MS);
+        scheduleNext(Math.min(BASE_POLL_MS * 1.35 ** idleTicks, MAX_IDLE_POLL_MS));
       } catch (err) {
         if (!alive || controller.signal.aborted) return;
 
@@ -161,11 +185,15 @@ function RunProgress() {
     };
   }, [job, id, router, retryEpoch]);
 
+  const planStep = (
+    <StepIndicator current={3} planId={id} running={!data || (data.status !== "done" && data.status !== "failed")} />
+  );
+
   if (!job) {
     return (
-      <div className="space-y-6">
-        <StepIndicator current={3} />
-        <ErrorBox title="Missing job ID" message="No active run was specified for this plan.">
+      <div className="mx-auto max-w-3xl space-y-8">
+        {planStep}
+        <ErrorBox title="No active run" message="No run was specified for this plan. Start one from the review page.">
           <RecoveryActions planId={id} />
         </ErrorBox>
       </div>
@@ -174,8 +202,8 @@ function RunProgress() {
 
   if (fatalError && !data) {
     return (
-      <div className="space-y-6">
-        <StepIndicator current={3} />
+      <div className="mx-auto max-w-3xl space-y-8">
+        {planStep}
         <ErrorBox title="Could not track progress" message={fatalError}>
           <RecoveryActions
             planId={id}
@@ -192,11 +220,12 @@ function RunProgress() {
 
   if (!data) {
     return (
-      <div className="space-y-6">
-        <StepIndicator current={3} />
-        <div className={`${cardCls} p-6`}>
-          <Loading label="Connecting to pipeline..." />
-          {transientError && <p className="text-xs text-amber-700 dark:text-amber-400">{transientError}</p>}
+      <div className="mx-auto max-w-3xl space-y-8">
+        {planStep}
+        <div className={`${cardCls} space-y-4 p-6`}>
+          <Loading label="Connecting to the pipeline..." />
+          <div className="skeleton h-3 w-full" />
+          {transientError && <p className="text-xs text-warn">{transientError}</p>}
         </div>
       </div>
     );
@@ -205,63 +234,41 @@ function RunProgress() {
   const stageIdx = STAGES.findIndex((s) => s.status === data.status);
   const activeStage = STAGES[stageIdx];
   const isFailed = data.status === "failed";
-  const progressValue = Math.max(0, Math.min(100, data.progress));
+  const isDone = data.status === "done";
+  const progressValue = Math.max(0, Math.min(100, Math.round(data.progress)));
+  const etaSeconds =
+    !isFailed && !isDone && progressValue >= 8 && elapsed >= 8
+      ? (elapsed * (100 - progressValue)) / progressValue
+      : null;
 
   return (
-    <div className="space-y-6">
-      <StepIndicator current={3} />
+    <div className="mx-auto max-w-3xl space-y-8">
+      {planStep}
 
-      <div className="space-y-1.5">
-        <h1 className="text-2xl font-bold tracking-tight text-slate-900 dark:text-slate-50">
-          {isFailed ? "Run stopped" : "Building your watch plan"}
+      <div className="space-y-2">
+        <h1 className={h1Cls}>
+          {isFailed ? "The run stopped" : isDone ? "Your plan is ready" : "Building your watch plan"}
         </h1>
-        <p className="text-sm text-slate-600 dark:text-slate-400">
-          {activeStage ? activeStage.hint : "Processing your study plan across YouTube transcripts."}
+        <p className="text-sm leading-relaxed text-ink-2">
+          {isFailed
+            ? "Nothing was lost. Your topics are saved, so you can adjust them and run again."
+            : activeStage?.hint ?? "Working through your syllabus."}
         </p>
       </div>
 
-      <div className={`${cardCls} space-y-6 p-5 sm:p-6`}>
-        <ol className="grid grid-cols-2 gap-2.5 sm:grid-cols-5" aria-label="Pipeline stages">
-          {STAGES.map((stage, idx) => {
-            const isCurrent = stage.status === data.status;
-            const isDone = data.status === "done" || (stageIdx >= 0 && idx < stageIdx);
-            return (
-              <li
-                key={stage.status}
-                aria-current={isCurrent ? "step" : undefined}
-                className={`flex items-center gap-2 rounded-xl border px-3 py-2.5 text-xs font-semibold transition-colors ${
-                  isCurrent
-                    ? "border-indigo-600 bg-indigo-50 text-indigo-700 dark:border-indigo-500 dark:bg-indigo-950/60 dark:text-indigo-300"
-                    : isDone
-                      ? "border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-900 dark:bg-emerald-950/40 dark:text-emerald-300"
-                      : "border-slate-200 bg-slate-50/70 text-slate-500 dark:border-slate-800 dark:bg-slate-950/40 dark:text-slate-400"
-                }`}
-              >
-                <span
-                  aria-hidden="true"
-                  className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-[11px] ${
-                    isCurrent
-                      ? "bg-indigo-600 text-white"
-                      : isDone
-                        ? "bg-emerald-600 text-white"
-                        : "bg-slate-200 text-slate-600 dark:bg-slate-800 dark:text-slate-400"
-                  }`}
-                >
-                  {isDone ? "✓" : idx + 1}
-                </span>
-                <span className="truncate">{stage.label}</span>
-              </li>
-            );
-          })}
-        </ol>
-
-        <div className="space-y-2">
-          <div className="flex items-center justify-between gap-3 text-sm">
-            <span aria-live="polite" className="font-medium text-slate-800 dark:text-slate-200">
-              {data.message || (activeStage ? activeStage.hint : "Working...")}
-            </span>
-            <span className="font-semibold tabular-nums text-indigo-600 dark:text-indigo-400">
-              {progressValue}%
+      <div className={`${cardCls} space-y-7 p-5 sm:p-7`}>
+        <div className="space-y-3">
+          <div className="flex items-baseline justify-between gap-3">
+            <p
+              aria-live="polite"
+              aria-atomic="true"
+              className="min-w-0 flex-1 truncate text-sm font-medium text-ink"
+            >
+              {data.message || activeStage?.label || "Working..."}
+            </p>
+            <span className="font-display text-3xl font-semibold tabular-nums text-ink">
+              {progressValue}
+              <span className="text-lg text-ink-3">%</span>
             </span>
           </div>
           <div
@@ -269,49 +276,83 @@ function RunProgress() {
             aria-valuenow={progressValue}
             aria-valuemin={0}
             aria-valuemax={100}
-            aria-label="Job progress"
-            className="h-3 w-full overflow-hidden rounded-full bg-slate-100 dark:bg-slate-800"
+            aria-label="Run progress"
+            className="h-2.5 w-full overflow-hidden rounded-full bg-surface-2"
           >
             <div
-              className={`h-full rounded-full transition-all duration-500 ease-out ${
-                isFailed ? "bg-rose-500" : "bg-indigo-600"
+              className={`h-full rounded-full transition-[width] duration-700 ease-out ${
+                isFailed ? "bg-bad" : isDone ? "bg-ok" : "bg-accent bar-active"
               }`}
               style={{ width: `${progressValue}%` }}
             />
           </div>
+          <div className="flex justify-between text-xs tabular-nums text-ink-3">
+            <span>Elapsed {fmtClock(elapsed)}</span>
+            <span>
+              {etaSeconds !== null
+                ? `About ${etaSeconds < 60 ? "under a minute" : `${Math.round(etaSeconds / 60)} min`} left`
+                : isDone || isFailed
+                  ? ""
+                  : "Usually 1 to 3 minutes"}
+            </span>
+          </div>
         </div>
 
-        <div className="grid grid-cols-2 gap-3 border-t border-slate-100 pt-4 dark:border-slate-800">
-          <div className="rounded-lg bg-slate-50 px-3.5 py-2.5 dark:bg-slate-950/50">
-            <p className="text-[11px] font-medium uppercase tracking-wider text-slate-500 dark:text-slate-400">
-              YouTube Quota
-            </p>
-            <p className="mt-0.5 text-sm font-semibold tabular-nums text-slate-900 dark:text-slate-100">
-              {data.quota_units.toLocaleString()} units
-            </p>
+        <ol className="grid grid-cols-1 gap-2 sm:grid-cols-5" aria-label="Pipeline stages">
+          {STAGES.map((stage, idx) => {
+            const isCurrent = stage.status === data.status;
+            const stageDone = isDone || (stageIdx >= 0 && idx < stageIdx);
+            return (
+              <li
+                key={stage.status}
+                aria-current={isCurrent ? "step" : undefined}
+                className={`flex items-center gap-2 rounded-xl border px-3 py-2.5 text-xs font-semibold transition-colors ${
+                  isCurrent && !isFailed
+                    ? "border-accent-line bg-accent-soft text-accent"
+                    : stageDone
+                      ? "border-ok-line bg-ok-soft text-ok"
+                      : "border-line bg-surface-2/60 text-ink-3"
+                }`}
+              >
+                <span
+                  aria-hidden="true"
+                  className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-[11px] ${
+                    isCurrent && !isFailed
+                      ? "bg-accent text-accent-ink"
+                      : stageDone
+                        ? "bg-ok text-bg"
+                        : "bg-line text-ink-3"
+                  }`}
+                >
+                  {stageDone ? "✓" : isCurrent && !isFailed ? <span className="h-1.5 w-1.5 animate-beat rounded-full bg-accent-ink" /> : idx + 1}
+                </span>
+                <span className="truncate">{stage.label}</span>
+                <span className="sr-only">{stageDone ? "done" : isCurrent ? "in progress" : "pending"}</span>
+              </li>
+            );
+          })}
+        </ol>
+
+        <dl className="grid grid-cols-2 gap-3 border-t border-line pt-5">
+          <div className="rounded-xl bg-surface-2/70 px-4 py-3">
+            <dt className="text-[11px] font-semibold uppercase tracking-wider text-ink-3">YouTube quota</dt>
+            <dd className="mt-0.5 text-base font-semibold tabular-nums text-ink">
+              {data.quota_units.toLocaleString()} <span className="text-xs font-normal text-ink-3">units</span>
+            </dd>
           </div>
-          <div className="rounded-lg bg-slate-50 px-3.5 py-2.5 dark:bg-slate-950/50">
-            <p className="text-[11px] font-medium uppercase tracking-wider text-slate-500 dark:text-slate-400">
-              LLM Tokens
-            </p>
-            <p className="mt-0.5 text-sm font-semibold tabular-nums text-slate-900 dark:text-slate-100">
+          <div className="rounded-xl bg-surface-2/70 px-4 py-3">
+            <dt className="text-[11px] font-semibold uppercase tracking-wider text-ink-3">LLM tokens</dt>
+            <dd className="mt-0.5 text-base font-semibold tabular-nums text-ink">
               {data.llm_tokens.toLocaleString()}
-            </p>
+            </dd>
           </div>
-        </div>
+        </dl>
       </div>
 
-      {transientError && (
-        <div
-          role="status"
-          className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs font-medium text-amber-900 dark:border-amber-900/70 dark:bg-amber-950/40 dark:text-amber-200"
-        >
-          {transientError}
-        </div>
-      )}
+      {transientError && <ErrorBox tone="warn" message={transientError} />}
 
       {fatalError && (
-        <ErrorBox title="Polling stopped" message={fatalError}>
+        <ErrorBox title="Stopped checking progress" message={fatalError}>
           <RecoveryActions
             planId={id}
             onRetry={() => {
@@ -334,7 +375,7 @@ function RunProgress() {
 
 export default function RunPage() {
   return (
-    <Suspense fallback={<Loading label="Loading progress view..." />}>
+    <Suspense fallback={<Loading label="Loading progress..." />}>
       <RunProgress />
     </Suspense>
   );

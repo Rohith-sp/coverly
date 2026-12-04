@@ -2,22 +2,32 @@
 
 import { useEffect, useState } from "react";
 import Link from "next/link";
-import { btn2Cls } from "@/components/ui";
+import { btn2Cls, btnGhostCls } from "@/components/ui";
 
 export function ResultActions({
   planId,
   markdown,
+  links,
 }: {
   planId: string;
   markdown: string;
+  /** Deep links (with start time) for "Open all". */
+  links: string[];
 }) {
   const [copyState, setCopyState] = useState<"idle" | "copied" | "failed">("idle");
+  const [openNote, setOpenNote] = useState<string | null>(null);
 
   useEffect(() => {
     if (copyState === "idle") return;
-    const timer = setTimeout(() => setCopyState("idle"), 2000);
-    return () => clearTimeout(timer);
+    const t = setTimeout(() => setCopyState("idle"), 2200);
+    return () => clearTimeout(t);
   }, [copyState]);
+
+  useEffect(() => {
+    if (!openNote) return;
+    const t = setTimeout(() => setOpenNote(null), 5000);
+    return () => clearTimeout(t);
+  }, [openNote]);
 
   async function onCopy() {
     try {
@@ -28,44 +38,39 @@ export function ResultActions({
     }
   }
 
+  function onOpenAll() {
+    let opened = 0;
+    for (const href of links) {
+      const w = window.open(href, "_blank", "noopener,noreferrer");
+      if (w) opened += 1;
+    }
+    if (opened < links.length) {
+      setOpenNote(`Your browser blocked ${links.length - opened} tab(s). Allow pop-ups for this site and try again.`);
+    }
+  }
+
   return (
-    <div className="flex flex-wrap items-center gap-2.5">
-      <button type="button" onClick={onCopy} className={btn2Cls}>
-        {copyState === "copied" ? (
-          <>
-            <span aria-hidden="true" className="text-emerald-600 dark:text-emerald-400">
-              ✓
-            </span>
-            <span>Copied!</span>
-          </>
-        ) : copyState === "failed" ? (
-          <span>Copy unavailable</span>
-        ) : (
-          <>
-            <svg
-              aria-hidden="true"
-              viewBox="0 0 20 20"
-              fill="currentColor"
-              className="h-4 w-4 text-slate-500 dark:text-slate-400"
-            >
-              <path d="M7 3.5A1.5 1.5 0 0 1 8.5 2h3.879a1.5 1.5 0 0 1 1.06.44l3.122 3.12A1.5 1.5 0 0 1 17 6.622V12.5a1.5 1.5 0 0 1-1.5 1.5h-1v-3.379a3 3 0 0 0-.879-2.121L10.5 5.379A3 3 0 0 0 8.379 4.5H7v-1Z" />
-              <path d="M4.5 6A1.5 1.5 0 0 0 3 7.5v9A1.5 1.5 0 0 0 4.5 18h7a1.5 1.5 0 0 0 1.5-1.5v-5.879a1.5 1.5 0 0 0-.44-1.06L9.44 6.439A1.5 1.5 0 0 0 8.378 6H4.5Z" />
-            </svg>
-            <span>Copy as Markdown</span>
-          </>
+    <div className="no-print flex flex-col items-start gap-2 sm:items-end">
+      <div className="flex flex-wrap items-center gap-2">
+        <button type="button" onClick={onCopy} className={btn2Cls}>
+          <span aria-live="polite">
+            {copyState === "copied" ? "Copied" : copyState === "failed" ? "Copy unavailable" : "Copy as Markdown"}
+          </span>
+        </button>
+        {links.length > 1 && (
+          <button type="button" onClick={onOpenAll} className={btn2Cls}>
+            Open all {links.length}
+          </button>
         )}
-      </button>
-
-      <Link href={`/plans/${planId}/review`} className={btn2Cls}>
-        Edit topics &amp; re-run
-      </Link>
-
-      <Link
-        href="/"
-        className="inline-flex items-center justify-center rounded-lg px-3 py-2 text-sm font-medium text-slate-600 transition-colors hover:bg-slate-100 hover:text-slate-900 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-500 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
-      >
-        New plan
-      </Link>
+        <Link href={`/plans/${planId}/review`} className={btnGhostCls}>
+          Edit topics
+        </Link>
+      </div>
+      {openNote && (
+        <p role="status" className="max-w-xs text-xs text-warn sm:text-right">
+          {openNote}
+        </p>
+      )}
     </div>
   );
 }

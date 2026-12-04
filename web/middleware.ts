@@ -1,6 +1,6 @@
 import { createServerClient } from "@supabase/ssr";
 import { NextResponse, type NextRequest } from "next/server";
-import { getSupabaseConfig } from "@/lib/supabase/config";
+import { getSupabaseConfig, sanitizeNextPath } from "@/lib/supabase/config";
 
 function redirectWithCookies(url: URL, sourceResponse: NextResponse): NextResponse {
   const response = NextResponse.redirect(url);
@@ -53,9 +53,10 @@ export async function middleware(request: NextRequest) {
   }
 
   if (user && pathname === "/login" && request.nextUrl.searchParams.get("mode") !== "reset") {
-    const homeUrl = request.nextUrl.clone();
-    homeUrl.pathname = "/";
-    homeUrl.search = "";
+    // Honor ?next= (sanitized) but never bounce back into /login, which would loop.
+    const rawNext = sanitizeNextPath(request.nextUrl.searchParams.get("next"));
+    const target = rawNext.startsWith("/login") || rawNext.startsWith("/auth/") ? "/" : rawNext;
+    const homeUrl = new URL(target, request.nextUrl.origin);
     return redirectWithCookies(homeUrl, supabaseResponse);
   }
 

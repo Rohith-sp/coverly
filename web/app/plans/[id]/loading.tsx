@@ -1,11 +1,11 @@
-import { Loading } from "@/components/Loading";
+import { PageSkeleton } from "@/components/Loading";
 import { StepIndicator } from "@/components/StepIndicator";
 
 export default function ResultLoading() {
   return (
-    <div className="space-y-6">
+    <div className="space-y-8">
       <StepIndicator current={3} />
-      <Loading label="Loading your watch plan..." />
+      <PageSkeleton rows={4} />
     </div>
   );
 }
