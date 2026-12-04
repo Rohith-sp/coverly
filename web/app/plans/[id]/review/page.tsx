@@ -25,7 +25,7 @@ export default async function ReviewPage({ params }: PageProps<"/plans/[id]/revi
             <p className="text-sm text-ink-2">
               This plan does not exist, was removed, or belongs to another account.
             </p>
-            <Link href="/" className={btnCls}>
+            <Link href="/new" className={btnCls}>
               Start a new plan
             </Link>
           </div>
@@ -43,7 +43,7 @@ export default async function ReviewPage({ params }: PageProps<"/plans/[id]/revi
           <Link href={`/plans/${id}/review`} className={btn2Cls}>
             Try again
           </Link>
-          <Link href="/" className={btn2Cls}>
+          <Link href="/new" className={btn2Cls}>
             Start a new plan
           </Link>
         </ErrorBox>

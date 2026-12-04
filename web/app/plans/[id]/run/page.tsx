@@ -44,7 +44,7 @@ function RecoveryActions({
       <Link href={`/plans/${planId}/review`} className={btn2Cls}>
         Back to review
       </Link>
-      <Link href="/" className={btn2Cls}>
+      <Link href="/new" className={btn2Cls}>
         Start new plan
       </Link>
     </div>

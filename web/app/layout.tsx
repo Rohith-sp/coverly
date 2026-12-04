@@ -5,6 +5,7 @@ import { Loading } from "@/components/Loading";
 import { LogoMark } from "@/components/Logo";
 import { UserMenu } from "@/components/UserMenu";
 import { getViewer } from "@/lib/supabase/viewer";
+import { Footer } from "@/components/Footer";
 import { btnGhostCls } from "@/components/ui";
 import "./globals.css";
 
@@ -15,6 +16,13 @@ export const metadata: Metadata = {
   },
   description:
     "Turn any study plan into the smallest set of YouTube videos and timestamp ranges that covers every topic, in syllabus order.",
+  openGraph: {
+    type: "website",
+    siteName: "Coverly",
+    title: "Coverly: the shortest YouTube watch plan for any syllabus",
+    description:
+      "Turn any study plan into the smallest set of YouTube videos and timestamp ranges that covers every topic, in syllabus order.",
+  },
 };
 
 export const viewport: Viewport = {
@@ -39,7 +47,7 @@ export default async function RootLayout({ children }: LayoutProps<"/">) {
         </a>
         <header className="sticky top-0 z-30 border-b border-line bg-bg/80 backdrop-blur-md">
           <div className="mx-auto flex max-w-5xl items-center justify-between gap-4 px-4 py-3 sm:px-6">
-            <Link href="/" className="group flex items-center gap-2.5 rounded-lg">
+            <Link href="/" aria-label="Coverly home" className="group flex items-center gap-2.5 rounded-lg">
               <LogoMark className="h-8 w-8 transition-transform group-hover:-rotate-6" />
               <span className="font-display text-xl font-semibold tracking-tight text-ink">
                 Coverly
@@ -51,8 +59,11 @@ export default async function RootLayout({ children }: LayoutProps<"/">) {
                   My plans
                 </Link>
               )}
-              <Link href="/" className={`${btnGhostCls} hidden sm:inline-flex`}>
+              <Link href="/new" className={`${btnGhostCls} hidden sm:inline-flex`}>
                 New plan
+              </Link>
+              <Link href="/about" className={btnGhostCls}>
+                About
               </Link>
               <UserMenu
                 key={email ?? "guest"}
@@ -67,15 +78,7 @@ export default async function RootLayout({ children }: LayoutProps<"/">) {
           <Suspense fallback={<Loading />}>{children}</Suspense>
         </main>
 
-        <footer className="no-print border-t border-line">
-          <div className="mx-auto flex max-w-5xl flex-col gap-1 px-4 py-6 text-xs text-ink-3 sm:flex-row sm:items-center sm:justify-between sm:px-6">
-            <p>
-              <span className="font-semibold text-ink-2">Coverly</span> picks the fewest videos
-              that cover your whole syllabus.
-            </p>
-            <p>Up to 40 topics per plan. Coverage is checked against transcripts.</p>
-          </div>
-        </footer>
+<Footer />
       </body>
     </html>
   );

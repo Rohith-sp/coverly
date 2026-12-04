@@ -26,7 +26,7 @@ function isEmailNotConfirmedError(err: { code?: string; message?: string }): boo
 
 function getEmailRedirectTo(nextPath: string): string {
   const base = `${window.location.origin}/auth/callback`;
-  if (nextPath && nextPath !== "/") {
+  if (nextPath && nextPath !== "/new") {
     return `${base}?next=${encodeURIComponent(nextPath)}`;
   }
   return base;
@@ -34,7 +34,7 @@ function getEmailRedirectTo(nextPath: string): string {
 
 export function AuthForm({
   initialMode = "signin",
-  nextPath = "/",
+  nextPath = "/new",
   initialError = null,
   hasRecoverySession = false,
 }: AuthFormProps) {
@@ -112,7 +112,7 @@ export function AuthForm({
           in, or continue using Coverly in local unauthenticated mode.
         </p>
         <div className="pt-1">
-          <Link href="/" className={btnCls}>
+          <Link href="/new" className={btnCls}>
             Back to home
           </Link>
         </div>
@@ -298,7 +298,7 @@ export function AuthForm({
         return;
       }
 
-      router.push("/");
+      router.push("/new");
       router.refresh();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to update password.");

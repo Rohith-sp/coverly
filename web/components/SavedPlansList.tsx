@@ -100,7 +100,7 @@ export async function SavedPlansList({
           <p className="mt-1 text-sm text-ink-3">
             Paste a syllabus to create your first watch plan.
           </p>
-          <Link href="/" className={`${btn2Cls} mt-4`}>
+          <Link href="/new" className={`${btn2Cls} mt-4`}>
             Create a plan
           </Link>
         </div>

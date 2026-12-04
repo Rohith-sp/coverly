@@ -96,7 +96,7 @@ export default async function ResultPage({ params }: PageProps<"/plans/[id]">) {
               <Link href={`/plans/${id}/review`} className={btnCls}>
                 Review topics
               </Link>
-              <Link href="/" className={btn2Cls}>
+              <Link href="/new" className={btn2Cls}>
                 New plan
               </Link>
             </div>
@@ -224,7 +224,7 @@ export default async function ResultPage({ params }: PageProps<"/plans/[id]">) {
             <Link href={`/plans/${id}/review`} className={btnCls}>
               Edit topics and re-run
             </Link>
-            <Link href="/" className={btn2Cls}>
+            <Link href="/new" className={btn2Cls}>
               New plan
             </Link>
           </div>

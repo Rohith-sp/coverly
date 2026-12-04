@@ -55,7 +55,7 @@ export async function middleware(request: NextRequest) {
   if (user && pathname === "/login" && request.nextUrl.searchParams.get("mode") !== "reset") {
     // Honor ?next= (sanitized) but never bounce back into /login, which would loop.
     const rawNext = sanitizeNextPath(request.nextUrl.searchParams.get("next"));
-    const target = rawNext.startsWith("/login") || rawNext.startsWith("/auth/") ? "/" : rawNext;
+    const target = rawNext.startsWith("/login") || rawNext.startsWith("/auth/") ? "/new" : rawNext;
     const homeUrl = new URL(target, request.nextUrl.origin);
     return redirectWithCookies(homeUrl, supabaseResponse);
   }

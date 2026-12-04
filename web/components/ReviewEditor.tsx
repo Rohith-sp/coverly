@@ -390,7 +390,7 @@ export function ReviewEditor({ plan }: { plan: PlanOut }) {
           <button type="button" disabled={busy || total >= MAX_TOPICS} className={btn2Cls} onClick={addModule}>
             + Module
           </button>
-          <Link href="/" className={`${btnGhostCls} ${busy ? "pointer-events-none opacity-50" : ""}`}>
+          <Link href="/new" className={`${btnGhostCls} ${busy ? "pointer-events-none opacity-50" : ""}`}>
             Cancel
           </Link>
           <button type="button" disabled={!valid || busy} onClick={onFind} className={btnCls}>

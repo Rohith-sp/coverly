@@ -20,10 +20,10 @@ export function isSupabaseAuthConfigured(): boolean {
  * Restrict post-auth redirects to safe relative paths to prevent open redirects.
  */
 export function sanitizeNextPath(raw: string | null | undefined): string {
-  if (!raw) return "/";
+  if (!raw) return "/new";
   const trimmed = raw.trim();
   if (trimmed.startsWith("/") && !trimmed.startsWith("//") && !trimmed.startsWith("/\\")) {
     return trimmed;
   }
-  return "/";
+  return "/new";
 }

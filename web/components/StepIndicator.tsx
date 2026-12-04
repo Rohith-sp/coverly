@@ -9,7 +9,7 @@ const STEPS = [
 type StepNum = 1 | 2 | 3;
 
 function hrefFor(num: StepNum, planId?: string): string | null {
-  if (num === 1) return "/";
+  if (num === 1) return "/new";
   if (num === 2 && planId) return `/plans/${planId}/review`;
   return null;
 }

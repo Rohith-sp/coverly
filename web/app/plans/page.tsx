@@ -15,7 +15,7 @@ export default function PlansPage() {
           <h1 className={h1Cls}>My plans</h1>
           <p className="text-sm text-ink-2">Every syllabus you have turned into a watch plan.</p>
         </div>
-        <Link href="/" className={btnCls}>
+        <Link href="/new" className={btnCls}>
           New plan
         </Link>
       </div>

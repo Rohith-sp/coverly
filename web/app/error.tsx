@@ -11,7 +11,7 @@ export default function GlobalError({ reset }: { error: Error & { digest?: strin
         <button type="button" onClick={reset} className={btnCls}>
           Try again
         </button>
-        <Link href="/" className={btn2Cls}>
+        <Link href="/new" className={btn2Cls}>
           Go home
         </Link>
       </ErrorBox>
