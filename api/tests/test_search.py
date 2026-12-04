@@ -332,4 +332,4 @@ async def test_malformed_json_and_non_dict_ids_handled_safely() -> None:
     async with _client(weird_items) as c:
         out = await search.search_topics(c, "K", [_topic(0)], "en", 10)
     assert out.video_ids == {"t0": [VID]}
-    assert search.CONCURRENCY == 8
+    assert search.CONCURRENCY == 16

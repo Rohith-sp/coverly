@@ -79,7 +79,11 @@ def _mock_pipeline(monkeypatch: pytest.MonkeyPatch) -> None:
         )
 
     async def fake_tag(
-        _c: object, topics: list[object], segs: list[Segment], _s: object = None
+        _c: object,
+        topics: list[object],
+        segs: list[Segment],
+        _s: object = None,
+        **_kw: object,
     ) -> tag.TagOutcome:
         tags = [
             Tag(

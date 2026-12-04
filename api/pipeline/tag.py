@@ -9,6 +9,7 @@ import json
 import logging
 import re
 import unicodedata
+from collections.abc import Awaitable, Callable
 from typing import NamedTuple
 
 import httpx
@@ -185,18 +186,37 @@ async def tag_segments(
     topics: list[Topic],
     segments: list[Segment],
     settings: Settings | None = None,
+    on_batch: Callable[[int, int], Awaitable[None]] | None = None,
 ) -> TagOutcome:
-    """Tag segments in bounded concurrent batches. Failed batches are skipped, never raised."""
+    """Tag segments in bounded concurrent batches. Failed batches are skipped, never raised.
+
+    `on_batch(done, total)` is awaited after each batch finishes (progress / heartbeat).
+    """
     settings = settings or get_settings()
     size = max(1, settings.tag_batch_size)
     batches = [segments[i : i + size] for i in range(0, len(segments), size)]
     sem = asyncio.Semaphore(max(2, len(settings.groq_api_keys) * 2))
 
-    async def run_one(index: int, batch: list[Segment]) -> tuple[list[Tag] | None, int]:
-        async with sem:
-            return await _tag_batch(client, index, topics, batch, settings)
+    finished = 0
 
-    results = await asyncio.gather(*(run_one(i, b) for i, b in enumerate(batches)))
+    async def run_one(index: int, batch: list[Segment]) -> tuple[list[Tag] | None, int]:
+        nonlocal finished
+        async with sem:
+            out = await _tag_batch(client, index, topics, batch, settings)
+        finished += 1
+        if on_batch is not None:
+            await on_batch(finished, len(batches))
+        return out
+
+    tasks = [asyncio.ensure_future(run_one(i, b)) for i, b in enumerate(batches)]
+    try:
+        results = await asyncio.gather(*tasks)
+    except BaseException:
+        # Auth/config errors abort tagging: stop queued batches instead of letting them keep
+        # spending free-tier tokens in the background after the job has moved on.
+        for task in tasks:
+            task.cancel()
+        raise
     best: dict[tuple[str, str], Tag] = {}
     conf_min = settings.tag_confidence_min
     tokens = failed = 0

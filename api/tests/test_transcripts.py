@@ -216,7 +216,7 @@ async def test_runs_in_dedicated_transcript_executor(monkeypatch: pytest.MonkeyP
     t = await fetch_transcript(VID, ["en"], asyncio.Semaphore(1))
     assert t.source == "auto"
     assert seen_threads and seen_threads[0].startswith("transcript")
-    assert transcripts._EXECUTOR._max_workers == 12
+    assert transcripts._EXECUTOR._max_workers == transcripts.EXECUTOR_WORKERS
 
 
 def test_timeout_adapter_applies_default_timeout(monkeypatch: pytest.MonkeyPatch) -> None:

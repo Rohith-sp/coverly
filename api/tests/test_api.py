@@ -68,7 +68,11 @@ def mocks(monkeypatch: pytest.MonkeyPatch, db_path: Path) -> None:
         return Transcript(video_id=vid, language="en", source="manual", lines=lines)
 
     async def fake_tag(
-        _c: object, topics: list[object], segs: list[Segment], _s: object = None
+        _c: object,
+        topics: list[object],
+        segs: list[Segment],
+        _s: object = None,
+        **_kw: object,
     ) -> tag.TagOutcome:
         tags = [
             Tag(segment_id=segs[0].id, topic_id=getattr(t, "topic_id"), depth=3, confidence=0.9)  # noqa: B009
@@ -155,7 +159,7 @@ def test_run_end_to_end_and_cached_rerun(client: TestClient) -> None:
 def test_stage_error_gives_partial_result(
     client: TestClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    async def boom(*_a: object) -> tag.TagOutcome:
+    async def boom(*_a: object, **_kw: object) -> tag.TagOutcome:
         raise llm.LLMRequestError("groq down")
 
     monkeypatch.setattr(tag, "tag_segments", boom)
@@ -518,3 +522,76 @@ def test_store_segments_cleans_stale_without_cascading_unchanged_tags(
         "SELECT segment_id FROM segment_tags WHERE plan_id=?", (pid,)
     ).fetchall()
     assert remaining_tags == [{"segment_id": "v1_00"}]
+
+
+_REAL_SEARCH_TOPICS = search.search_topics
+_REAL_FETCH_VIDEOS = search.fetch_videos
+
+
+def test_missing_youtube_key_gives_partial_result_not_failure(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression: an empty YOUTUBE_API_KEY raised ValueError and failed the whole job."""
+    from config import get_settings
+
+    monkeypatch.setenv("YOUTUBE_API_KEY", "")
+    get_settings.cache_clear()
+    monkeypatch.setattr(search, "search_topics", _REAL_SEARCH_TOPICS)
+    monkeypatch.setattr(search, "fetch_videos", _REAL_FETCH_VIDEOS)
+    job = _run(client, _plan(client))
+    assert job["status"] == "done", job
+    assert "YOUTUBE_API_KEY" in str(job["message"])
+
+
+def test_progress_never_moves_backwards(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Regression: transcript top-ups grow the stage total, which made progress drop."""
+    written: list[int] = []
+
+    def fake_write(_j: str, _s: str, progress: int, *_a: object) -> None:
+        written.append(progress)
+
+    monkeypatch.setattr(jobs, "_db_update_job", fake_write)
+    run = jobs._Run("j")
+
+    async def go() -> None:
+        await run.update("fetching", 45, "Transcripts 10/10")
+        await run.update("fetching", 41, "Transcripts 11/15")
+        await run.update("fetching", 44, "Transcripts 14/15")
+
+    asyncio.run(go())
+    assert written == [45, 45, 45]
+
+
+def test_transcript_fallback_does_not_wait_for_slow_fetches(
+    conn: db.Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A missing transcript schedules the topic's next video at once (no round barrier)."""
+    vids = {v: _video(v) for v in ("a", "b", "c")}
+    jobs._store_videos(conn, list(vids.values()))
+    conn.execute(
+        "INSERT INTO plans (id, title, raw_input, level, language) VALUES ('p','T','r','deep','en')"
+    )
+    conn.execute("INSERT INTO jobs (id, plan_id, status) VALUES ('j','p','fetching')")
+    conn.commit()
+
+    async def go() -> dict[str, Transcript]:
+        b_started = asyncio.Event()
+
+        async def fake_tr(vid: str, _l: list[str], _s: object = None) -> Transcript:
+            if vid == "a":
+                return Transcript(video_id=vid, language=None, source="none", lines=[])
+            if vid == "b":
+                b_started.set()
+            else:  # "c" (other topic) only finishes once the fallback "b" has started
+                await b_started.wait()
+            line = TranscriptLine(start_s=0, duration_s=5, text="ok")
+            return Transcript(video_id=vid, language="en", source="manual", lines=[line])
+
+        monkeypatch.setattr(transcripts, "fetch_transcript", fake_tr)
+        return await asyncio.wait_for(
+            jobs._fetch_transcripts(jobs._Run("j"), {"t0": ["a", "b"], "t1": ["c"]}, vids, "en", 1),
+            timeout=5,
+        )
+
+    trs = asyncio.run(go())
+    assert trs["b"].source == "manual" and trs["c"].source == "manual"

@@ -20,13 +20,13 @@ from schemas import Language, Transcript, TranscriptLine
 
 log = logging.getLogger(__name__)
 
-CONCURRENCY = 8
+CONCURRENCY = 16
 FETCH_TIMEOUT_S = 30.0
 CONNECT_TIMEOUT_S = 5.0
 READ_TIMEOUT_S = 20.0
 REQUEST_TIMEOUT: tuple[float, float] = (CONNECT_TIMEOUT_S, READ_TIMEOUT_S)
 POOL_SIZE = 16
-EXECUTOR_WORKERS = 12
+EXECUTOR_WORKERS = 24  # > CONCURRENCY: timed-out threads are abandoned, not killed
 
 _VIDEO_ID = re.compile(r"^[A-Za-z0-9_-]{11}$")
 _CHAPTER = re.compile(

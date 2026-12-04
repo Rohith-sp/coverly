@@ -26,7 +26,7 @@ API_BASE = "https://www.googleapis.com/youtube/v3"
 SEARCH_COST = 100
 VIDEOS_COST = 1
 VIDEOS_BATCH = 50
-CONCURRENCY = 8
+CONCURRENCY = 16  # concurrency only; quota is still one search.list per topic
 MAX_TRIES = 3
 BACKOFF_BASE_S = 1.0  # tests set this to 0
 TIMEOUT = httpx.Timeout(20.0, connect=5.0)
@@ -211,7 +211,7 @@ async def search_topics(
     language: Language,
     max_results: int,
 ) -> SearchOutcome:
-    """Search every topic (concurrency 8). Stops spending quota once it is exhausted."""
+    """Search every topic (bounded concurrency). Stops spending quota once it is exhausted."""
     key = _require_api_key(api_key)
     sem = asyncio.Semaphore(CONCURRENCY)
     results: dict[str, list[str]] = {}
@@ -302,7 +302,7 @@ async def _fetch_videos_batch(
 async def fetch_videos(
     client: httpx.AsyncClient, api_key: str, video_ids: list[str]
 ) -> VideosOutcome:
-    """Metadata for valid ids (deduped, order kept), batched by 50, concurrency 8."""
+    """Metadata for valid ids (deduped, order kept), batched by 50, bounded concurrency."""
     key = _require_api_key(api_key)
     unique = [v for v in dict.fromkeys(video_ids) if _valid_id(v)]
     chunks = [unique[i : i + VIDEOS_BATCH] for i in range(0, len(unique), VIDEOS_BATCH)]

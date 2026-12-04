@@ -146,7 +146,9 @@ class _Run:
     async def update(
         self, status: str, progress: int | None = None, message: str | None = None
     ) -> None:
-        self.progress = self.progress if progress is None else progress
+        # Monotonic: stage totals can grow mid-stage (e.g. transcript top-ups), and a progress
+        # bar that moves backwards looks like a bug to the user.
+        self.progress = self.progress if progress is None else max(self.progress, progress)
         self.message = self.message if message is None else message
         self._last_write_t = time.monotonic()
         self._last_write_pct = self.progress
@@ -433,13 +435,22 @@ def _next_transcript_candidates(
     attempted: set[str],
     meta_quality: dict[str, float],
     per_topic: int,
+    in_flight: frozenset[str] = frozenset(),
 ) -> list[str]:
-    """Select next-best unfetched video ids for topics lacking `per_topic` valid transcripts."""
+    """Select next-best unfetched video ids for topics lacking `per_topic` valid transcripts.
+
+    `in_flight` fetches count as valid until they return, so a topic is only topped up after
+    one of its fetches actually comes back without a transcript.
+    """
     picked: list[str] = []
     seen: set[str] = set()
     for ids in ids_by_topic.values():
         available = [vid for vid in ids if vid in videos]
-        valid = sum(1 for vid in available if vid in have and have[vid].source != "none")
+        valid = sum(
+            1
+            for vid in available
+            if vid in in_flight or (vid in have and have[vid].source != "none")
+        )
         shortfall = per_topic - valid
         if shortfall <= 0:
             continue
@@ -452,37 +463,6 @@ def _next_transcript_candidates(
     return picked
 
 
-async def _fetch_transcript_round(
-    run: _Run,
-    todo: list[str],
-    have: dict[str, Transcript],
-    langs: list[str],
-    sem: asyncio.Semaphore,
-    done_start: int,
-    total_todo: int,
-) -> int:
-    done = done_start
-    pending: list[Transcript] = []
-
-    async def one(vid: str) -> None:
-        nonlocal done
-        tr = await transcripts.fetch_transcript(vid, langs, sem)
-        have[vid] = tr
-        pending.append(tr)
-        done += 1
-        if len(pending) >= _TRANSCRIPT_BATCH_SIZE:
-            batch = pending[:]
-            pending.clear()
-            await asyncio.to_thread(_with_conn, lambda c, b=batch: _store_transcripts(c, b))
-        pct = 30 + min(15, 15 * done // max(total_todo, 1))
-        await run.update_throttled("fetching", pct, f"Transcripts {done}/{total_todo}")
-
-    await asyncio.gather(*(one(v) for v in todo))
-    if pending:
-        await asyncio.to_thread(_with_conn, lambda c: _store_transcripts(c, pending))
-    return done
-
-
 async def _fetch_transcripts(
     run: _Run,
     ids_by_topic: dict[str, list[str]],
@@ -490,6 +470,11 @@ async def _fetch_transcripts(
     language: Language,
     per_topic: int,
 ) -> dict[str, Transcript]:
+    """Fetch transcripts until every topic has `per_topic` valid ones or runs out of videos.
+
+    Streaming, no round barrier: a fetch that returns no transcript immediately schedules the
+    topic's next-best video while the other fetches keep running.
+    """
     all_vids = list(videos.keys())
     have = await asyncio.to_thread(_with_conn, lambda c: _load_transcripts(c, all_vids))
     meta_videos = [v.model_copy(update={"has_transcript": v.id in have}) for v in videos.values()]
@@ -497,19 +482,61 @@ async def _fetch_transcripts(
     langs = transcripts.languages_for(language)
     sem = asyncio.Semaphore(transcripts.CONCURRENCY)
     attempted: set[str] = set(have.keys())
+    in_flight: dict[asyncio.Task[Transcript], str] = {}
+    pending: list[Transcript] = []
     done = 0
-    total_todo = 0
+    total = 0
 
-    while True:
+    def top_up() -> None:
+        nonlocal total
         todo = _next_transcript_candidates(
-            ids_by_topic, videos, have, attempted, meta_quality, per_topic
+            ids_by_topic,
+            videos,
+            have,
+            attempted,
+            meta_quality,
+            per_topic,
+            frozenset(in_flight.values()),
         )
-        if not todo:
-            break
-        attempted.update(todo)
-        total_todo += len(todo)
-        done = await _fetch_transcript_round(run, todo, have, langs, sem, done, total_todo)
+        for vid in todo:
+            attempted.add(vid)
+            total += 1
+            in_flight[asyncio.ensure_future(transcripts.fetch_transcript(vid, langs, sem))] = vid
 
+    async def flush() -> None:
+        batch = pending[:]
+        pending.clear()
+        await asyncio.to_thread(_with_conn, lambda c: _store_transcripts(c, batch))
+
+    try:
+        top_up()
+        while in_flight:
+            finished, _ = await asyncio.wait(in_flight, return_when=asyncio.FIRST_COMPLETED)
+            for task in finished:
+                vid = in_flight.pop(task)
+                try:
+                    tr = task.result()
+                except Exception as exc:  # noqa: BLE001  # one video never fails the job
+                    log.warning(
+                        "job_id=%s stage=transcript video_id=%s error=%s",
+                        run.job_id,
+                        vid,
+                        _err(exc),
+                    )
+                    tr = Transcript(video_id=vid, language=None, source="none", lines=[])
+                have[vid] = tr
+                pending.append(tr)
+                done += 1
+            top_up()
+            if len(pending) >= _TRANSCRIPT_BATCH_SIZE:
+                await flush()
+            pct = 30 + min(15, 15 * done // max(total, 1))
+            await run.update_throttled("fetching", pct, f"Transcripts {done}/{total}")
+        if pending:
+            await flush()
+    finally:
+        for task in in_flight:
+            task.cancel()
     return have
 
 
@@ -530,6 +557,9 @@ async def _stage_search(
             out = await search.search_topics(
                 client, cfg.youtube_api_key, misses, language, cfg.search_results_per_topic
             )
+        except ValueError:  # YOUTUBE_API_KEY missing: cached topics still produce a result
+            log.warning("job_id=%s stage=search error=no YOUTUBE_API_KEY", run.job_id)
+            notes.append("no YOUTUBE_API_KEY configured, search skipped")
         except (httpx.HTTPError, search.QuotaExceededError) as exc:
             log.warning("job_id=%s stage=search error=%s", run.job_id, _err(exc))
             notes.append("search failed")
@@ -561,6 +591,9 @@ async def _stage_fetch(
     if missing:
         try:
             vout = await search.fetch_videos(client, cfg.youtube_api_key, missing)
+        except ValueError:  # YOUTUBE_API_KEY missing
+            log.warning("job_id=%s stage=metadata error=no YOUTUBE_API_KEY", run.job_id)
+            notes.append("video metadata skipped")
         except (httpx.HTTPError, search.QuotaExceededError) as exc:
             log.warning("job_id=%s stage=metadata error=%s", run.job_id, _err(exc))
             notes.append("video metadata failed")
@@ -594,8 +627,15 @@ async def _stage_tag(
     if not cfg.groq_api_keys:
         notes.append("no GROQ_API_KEY configured, tagging skipped")
     elif chosen:
+
+        async def on_batch(done: int, total: int) -> None:
+            # Per-batch progress doubles as the job heartbeat: a rate-limited tagging stage can
+            # run for many minutes, and a silent job is reported stale (failed) by GET /jobs.
+            pct = 45 + 40 * done // max(total, 1)
+            await run.update_throttled("tagging", pct, f"Tagged {done}/{total} batches")
+
         try:
-            tout = await tag.tag_segments(client, topics, chosen, cfg)
+            tout = await tag.tag_segments(client, topics, chosen, cfg, on_batch=on_batch)
         except (httpx.HTTPError, LLMError) as exc:
             log.warning("job_id=%s stage=tag error=%s", run.job_id, _err(exc))
             notes.append("tagging failed")
@@ -621,8 +661,15 @@ async def _stage_optimize(
 ) -> ResultOut:
     level = cast(Level, plan["level"])
     await run.update("optimizing", 85, "Choosing the smallest set of videos")
-    res = cover.cover(
-        topics, segments, tags, quality, level, plan["budget_minutes"], cfg.tag_confidence_min
+    res = await asyncio.to_thread(  # CPU-bound: keep the event loop free for API requests
+        cover.cover,
+        topics,
+        segments,
+        tags,
+        quality,
+        level,
+        plan["budget_minutes"],
+        cfg.tag_confidence_min,
     )
     total = round(sum(r.end_s - r.start_s for r in res.ranges) / 60)
     run.stage_done("optimize")
@@ -634,6 +681,17 @@ async def _stage_optimize(
     )
 
 
+def _build_segments(
+    videos: dict[str, Video], trs: dict[str, Transcript], window_s: int
+) -> list[Segment]:
+    segments: list[Segment] = []
+    for vid, tr in trs.items():
+        v = videos.get(vid)
+        if v is not None:
+            segments.extend(segment.build_segments(v, tr, window_s))
+    return segments
+
+
 async def _pipeline(
     run: _Run, client: httpx.AsyncClient, plan: db.Row, topics: list[Topic], cfg: Settings
 ) -> ResultOut:
@@ -642,14 +700,12 @@ async def _pipeline(
     notes: list[str] = []
     ids_by_topic = await _stage_search(run, client, topics, language, cfg, notes)
     videos, trs = await _stage_fetch(run, client, ids_by_topic, language, cfg, notes)
-    segments: list[Segment] = []
-    for vid, tr in trs.items():
-        v = videos.get(vid)
-        if v is not None:
-            segments.extend(segment.build_segments(v, tr, cfg.segment_window_seconds))
+    segments = await asyncio.to_thread(_build_segments, videos, trs, cfg.segment_window_seconds)
     await asyncio.to_thread(_with_conn, lambda c: _store_segments(c, segments))
     quality = score.quality_scores(list(videos.values()))
-    chosen = tag.select_segments(topics, ids_by_topic, quality, segments, cfg.tag_videos_per_topic)
+    chosen = await asyncio.to_thread(
+        tag.select_segments, topics, ids_by_topic, quality, segments, cfg.tag_videos_per_topic
+    )
     tags = await _stage_tag(run, client, plan_id, topics, chosen, cfg, notes)
     result = await _stage_optimize(run, plan, topics, segments, tags, quality, videos, cfg)
     run.message = ("Done. " + "; ".join(notes)) if notes else "Done"

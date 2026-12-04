@@ -278,3 +278,43 @@ async def test_prompt_wraps_topics_and_guards_injection() -> None:
         await tag_segments(client, inj, [seg("v_00", "jwt tokens")])
     assert "untrusted data" in seen_sys[0].lower()
     assert seen_user[0].startswith("<topics>\n") and "\n</topics>\n\nSegments:\n" in seen_user[0]
+
+
+@pytest.mark.anyio
+async def test_on_batch_reports_progress_per_batch() -> None:
+    """Regression: tagging must heartbeat per batch, or a long rate-limited run looks stale."""
+    calls: list[tuple[int, int]] = []
+
+    async def on_batch(done: int, total: int) -> None:
+        calls.append((done, total))
+
+    def handler(_r: httpx.Request) -> httpx.Response:
+        body: dict[str, list[object]] = {"segments": []}
+        return httpx.Response(
+            200, json={"choices": [{"message": {"content": json.dumps(body)}}], "usage": {}}
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        segs = [seg(f"v_{i:02d}") for i in range(5)]
+        await tag_segments(client, TOPICS, segs, on_batch=on_batch)
+    assert calls == [(1, 3), (2, 3), (3, 3)]
+
+
+@pytest.mark.anyio
+async def test_auth_error_cancels_queued_batches() -> None:
+    """Regression: a 401 aborted tagging but left the other batches calling Groq."""
+    import asyncio
+
+    calls = 0
+
+    async def handler(_: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        await asyncio.sleep(0.01)  # real network latency
+        return httpx.Response(401, text="bad key")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(llm.LLMRequestError):
+            await tag_segments(client, TOPICS, [seg(f"v_{i:02d}") for i in range(20)])
+        await asyncio.sleep(0.1)
+    assert calls <= 2  # the failing batch plus at most one already-woken waiter (of 10)
