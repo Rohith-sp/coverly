@@ -2,7 +2,7 @@ import random
 
 import pytest
 
-from pipeline.score import quality_scores
+from pipeline.score import engagement, popularity, quality_scores
 from schemas import Video
 
 
@@ -21,21 +21,40 @@ def _video(vid: str, views: int, likes: int, has_transcript: bool = False) -> Vi
     )
 
 
-def test_normalization_within_pool() -> None:
-    q = quality_scores([_video("a", 9, 0), _video("b", 99, 10), _video("c", 999, 500)])
-    # engagement percentiles 0, .5, 1; popularity log10 1,2,3 -> 0, .5, 1; captions 0.7
-    assert q["a"] == pytest.approx(0.77)
-    assert q["b"] == pytest.approx(1.12)
-    assert q["c"] == pytest.approx(1.47)
+def test_popularity_absolute_log_scale() -> None:
+    assert popularity(0) == 0.0
+    assert popularity(999) == 0.0
+    assert popularity(31_622) == pytest.approx(0.5, abs=1e-3)
+    assert popularity(1_000_000) == pytest.approx(1.0, abs=1e-6)
+    assert popularity(50_000_000) == 1.0
 
 
-def test_single_video_gets_full_normalized_terms() -> None:
-    assert quality_scores([_video("a", 100, 1, True)]) == {"a": pytest.approx(1.5)}
+def test_engagement_small_sample_cannot_win() -> None:
+    tiny = engagement(3, 10)  # 30% raw like rate on 10 views
+    solid = engagement(30_000, 1_000_000)  # 3% on 1M views
+    assert tiny < solid
+    assert engagement(0, 0) == pytest.approx(0.25)  # prior rate 1% / full 4%
+    assert engagement(10**6, 10**6) == 1.0
+    assert engagement(500, 100) == engagement(100, 100)  # likes capped at views
 
 
-def test_all_equal_pool_is_constant() -> None:
-    q = quality_scores([_video("a", 50, 5), _video("b", 50, 5)])
-    assert q["a"] == q["b"] == pytest.approx(1.47)
+def test_best_of_bad_pool_is_not_top_score() -> None:
+    weak = quality_scores([_video("a", 200, 5), _video("b", 300, 6)])
+    strong = quality_scores([_video("c", 2_000_000, 80_000)])
+    assert max(weak.values()) < 1.0
+    assert strong["c"] > max(weak.values()) + 0.4
+
+
+def test_score_independent_of_pool() -> None:
+    alone = quality_scores([_video("a", 50_000, 1500)])["a"]
+    mixed = quality_scores([_video("a", 50_000, 1500), _video("b", 10, 9)])["a"]
+    assert alone == mixed
+
+
+def test_exact_value() -> None:
+    # views 1M -> pop 1.0; likes 30k -> rate (30000+10)/(1001000) / .04 = .7495; captions 1.0
+    q = quality_scores([_video("a", 1_000_000, 30_000, True)])["a"]
+    assert q == pytest.approx(0.5 + 0.4 * (30_010 / 1_001_000 / 0.04) + 0.3 + 0.2 + 0.1)
 
 
 def test_captions_term() -> None:
@@ -45,7 +64,7 @@ def test_captions_term() -> None:
 
 def test_zero_views_and_empty_pool() -> None:
     assert quality_scores([]) == {}
-    q = quality_scores([_video("a", 0, 0), _video("b", 10, 1)])
+    q = quality_scores([_video("a", 0, 0), _video("b", 10_000, 300)])
     assert q["a"] < q["b"]
 
 

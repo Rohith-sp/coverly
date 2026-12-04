@@ -7,8 +7,9 @@ import pytest
 
 import llm
 from config import get_settings
+from pipeline import tag as tag_mod
 from pipeline.tag import TagOutcome, select_segments, tag_segments
-from schemas import Depth, Segment, SegmentSource, Topic
+from schemas import Depth, Segment, SegmentSource, Topic, Video
 
 Responder = Callable[[list[dict[str, str]]], dict[str, object] | None]
 
@@ -318,3 +319,134 @@ async def test_auth_error_cancels_queued_batches() -> None:
             await tag_segments(client, TOPICS, [seg(f"v_{i:02d}") for i in range(20)])
         await asyncio.sleep(0.1)
     assert calls <= 2  # the failing batch plus at most one already-woken waiter (of 10)
+
+
+def test_lenient_prefilter_stems_acronyms_and_joined_words() -> None:
+    topics = [
+        Topic(
+            topic_id="lsm",
+            module="Storage",
+            name="Log Structured Merge trees",
+            position=0,
+            required_depth=2,
+        ),
+        Topic(
+            topic_id="em", module="Messaging", name="E-mail delivery", position=1, required_depth=1
+        ),
+    ]
+    segments = [
+        seg("a_00", "how an LSM compacts data"),  # acronym of the topic name
+        seg("a_01", "email is queued then delivered"),  # joined hyphen variant + stem
+        seg("a_02", "merging sorted runs"),  # merging -> merge
+        seg("a_03", "cooking pasta"),
+    ]
+    ids = {"lsm": ["a"], "em": ["a"]}
+    out = select_segments(topics, ids, {"a": 1.0}, segments, per_topic=5)
+    assert [s.id for s in out] == ["a_00", "a_01", "a_02"]
+
+
+def test_topic_with_no_match_still_gets_best_segments_per_video() -> None:
+    topics = [
+        Topic(topic_id="k", module="Infra", name="Kubernetes pods", position=0, required_depth=1)
+    ]
+    segments = [
+        Segment(
+            id=f"b_{i:02d}",
+            video_id="b",
+            start_s=i * 60,
+            end_s=i * 60 + 60,
+            text=text,
+            source="window",
+        )
+        for i, text in enumerate(["intro music", "scheduling a pod", "deploy steps", "outro"])
+    ]
+    out = select_segments(topics, {"k": ["b"]}, {"b": 1.0}, segments, per_topic=5)
+    assert [s.id for s in out] == ["b_01"]  # "pod" matches via stem; normal path
+    no_match = [s.model_copy(update={"text": "x"}) for s in segments]
+    out2 = select_segments(topics, {"k": ["b"]}, {"b": 1.0}, no_match, per_topic=5)
+    assert [s.id for s in out2] == ["b_00", "b_01"]  # capped fallback, earliest first
+
+
+def test_exclude_videos_reaches_next_ranked() -> None:
+    segments = [seg(f"{v}_00") for v in "abc"]
+    ids = {"jwt-1": ["a", "b", "c"]}
+    q = {"a": 1.2, "b": 1.0, "c": 0.9}
+    assert tag_mod.top_videos(ids, q, 1) == {"a"}
+    out = select_segments(TOPICS, ids, q, segments, per_topic=1, exclude_videos=frozenset({"a"}))
+    assert [s.id for s in out] == ["b_00"]
+
+
+def test_title_matches_names_topic_in_title_or_description() -> None:
+    def video(vid: str, title: str, desc: str = "", dur: int = 3000) -> Video:
+        return Video(
+            id=vid,
+            title=title,
+            channel_id="c",
+            channel_title="C",
+            duration_s=dur,
+            views=5000,
+            likes=10,
+            published_at=None,
+            description=desc,
+        )
+
+    topics = [
+        Topic(topic_id="j", module="Auth", name="JSON Web Tokens", position=0, required_depth=2),
+        Topic(topic_id="i", module="DB", name="B-tree indexes", position=1, required_depth=2),
+        Topic(topic_id="x", module="DB", name="Sharding", position=2, required_depth=2),
+        Topic(topic_id="s", module="DB", name="Skipped", position=3, required_depth=2),
+    ]
+    videos = {
+        "v1": video("v1", "Cooking"),
+        "v2": video("v2", "JSON web token tutorial"),
+        "v3": video("v3", "Databases", "In this video: b tree indexes explained"),
+        "v4": video("v4", "Replication"),
+        "v5": video("v5", "Skipped topic"),
+    }
+    ids = {"j": ["v1", "v2"], "i": ["v3"], "x": ["v4"], "s": ["v5"]}
+    segs, tags = tag_mod.title_matches(topics, ids, videos, {"s"})
+    assert [(t.topic_id, t.segment_id, t.depth, t.confidence) for t in tags] == [
+        ("j", "v2_title", 1, 0.5),
+        ("i", "v3_title", 1, 0.5),
+    ]
+    assert {(s.id, s.end_s) for s in segs} == {("v2_title", 1200), ("v3_title", 1200)}
+
+
+@pytest.mark.anyio
+async def test_rate_limited_batch_waits_and_retries(monkeypatch: pytest.MonkeyPatch) -> None:
+    real = llm.complete_json
+    hits = {"n": 0}
+    waits: list[float] = []
+
+    async def limited(client: httpx.AsyncClient, *args: object, **kw: object) -> object:
+        hits["n"] += 1
+        if hits["n"] == 1:
+            raise llm.LLMRequestError("rate limited", 429, tokens=3)
+        return await real(client, *args, **kw)  # type: ignore[arg-type]
+
+    async def fake_sleep(s: float) -> None:
+        waits.append(s)
+
+    monkeypatch.setattr(llm, "complete_json", limited)
+    monkeypatch.setattr(tag_mod, "_sleep", fake_sleep)
+    outcome, _ = await run([seg("ok_00")], tag_all)
+    assert outcome.failed_batches == 0 and len(outcome.tags) == 1
+    assert waits == [tag_mod.RATE_LIMIT_WAIT_S] and outcome.tokens == 10 + 3
+
+
+@pytest.mark.anyio
+async def test_rate_limit_retries_are_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
+    hits = {"n": 0}
+
+    async def always(*_a: object, **_kw: object) -> object:
+        hits["n"] += 1
+        raise llm.LLMRequestError("rate limited", 429)
+
+    async def fake_sleep(_s: float) -> None:
+        return None
+
+    monkeypatch.setattr(llm, "complete_json", always)
+    monkeypatch.setattr(tag_mod, "_sleep", fake_sleep)
+    outcome, _ = await run([seg("ok_00")], tag_all)
+    assert outcome.failed_batches == 1
+    assert hits["n"] == tag_mod.RATE_LIMIT_RETRIES + 1

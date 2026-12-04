@@ -126,12 +126,14 @@ Model names come from env only. Never hardcode a model string in code.
 ## 6. Algorithm constants (PRD §9)
 
 - Level → required depth: `beginner=1`, `interview=2`, `deep=3`
-- A segment covers a topic if `depth ≥ required` and `confidence ≥ TAG_CONFIDENCE_MIN`
+- A segment covers a topic if `depth ≥ required` and `confidence ≥ TAG_CONFIDENCE_MIN`; if no confident tag reaches the required depth, the topic's deepest confident tag covers it (reason says "best available")
 - Beginner plans: depth-3 tags cost +20%
-- `q(s) = 0.5 + 0.4*engagement + 0.3*popularity + 0.2*recency + 0.1*captions` (each term normalized to [0, 1]); `recency = 1.0` constant in v0
-- `cost(s) = duration_min / q(s) + switch_penalty` (2 min if the video isn't already selected, else 0)
+- `q(s) = 0.5 + 0.4*engagement + 0.3*popularity + 0.2*recency + 0.1*captions` (each term on an absolute [0, 1] scale: popularity = clamp((log10(views+1) − 3) / 3), engagement = like rate smoothed toward 1% over a 1k-view prior, /0.04, clamped); `recency = 1.0` constant in v0
+- `cost(s) = max(duration_min, MIN_TOPIC_MINUTES) / q(s) + switch_penalty` (2 min if the video isn't already selected, else 0)
 - Greedy: pick max `new_covered / cost` among candidates that still fit the budget; stop when everything is covered or nothing that fits gains anything. Budget-blocked topics are reported as `over budget`
-- Then: prune redundant picks → merge adjacent ranges of the same video → order by earliest syllabus position
+- Then: prune redundant picks → extend each pick with adjacent same-video segments (topic-tagged neighbour first, else the next one) to `MIN_TOPIC_MINUTES` (default 10) or the whole video, within budget → merge adjacent ranges of the same video → order by earliest syllabus position
+- One extra tagging pass for topics still uncovered (next-ranked `TAG_VIDEOS_PER_TOPIC` videos), then a last-resort title/description match (depth 1, confidence 0.5, reason "matched by title; not verified from transcript") for topics with no confident tag
+- Search: `SEARCH_RESULTS_PER_TOPIC=25`; candidates under 120 s, live/upcoming, or below `MIN_VIDEO_VIEWS` (1000) are dropped unless that empties the topic (then its best 3 stay)
 
 If any of these change, update this section and `docs/prd.md` §9 together.
 

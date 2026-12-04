@@ -30,6 +30,8 @@ CONCURRENCY = 16  # concurrency only; quota is still one search.list per topic
 MAX_TRIES = 3
 BACKOFF_BASE_S = 1.0  # tests set this to 0
 TIMEOUT = httpx.Timeout(20.0, connect=5.0)
+MIN_DURATION_S = 120  # Shorts and clips are too short to teach a topic
+FALLBACK_KEEP = 3  # videos kept for a topic whose whole pool fails the filters
 
 _VIDEO_ID = re.compile(r"^[A-Za-z0-9_-]{11}$")
 _DURATION = re.compile(r"^P(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?$")
@@ -61,8 +63,50 @@ class VideosOutcome(NamedTuple):
     quota_exceeded: bool
 
 
+# Leading numbering ("1.2", "Module 3:", "Unit 2 -") carries no search signal.
+_NUMBERING = re.compile(
+    r"^\s*(?:(?:module|unit|chapter|week|part|section|lesson)\s*)?[0-9ivx]+(?:\.[0-9]+)*"
+    r"\s*[:.)\-]*\s+",
+    re.IGNORECASE,
+)
+# Leading filler that narrows YouTube matching without adding meaning.
+_FILLER = re.compile(
+    r"^(?:an?\s+)?(?:introduction|intro|overview|basics|fundamentals|understanding|"
+    r"what\s+is|what\s+are|the)\s+(?:(?:to|of)(?:\s+|$))?(?:(?:an?|the)\s+)?",
+    re.IGNORECASE,
+)
+_WORD = re.compile(r"[\w+#]+", re.UNICODE)
+MODULE_CONTEXT_MAX_WORDS = 3  # a longer module name makes the query narrow and noisy
+
+
+def _clean(text: str) -> str:
+    cleaned = _NUMBERING.sub("", text.strip())
+    stripped = _FILLER.sub("", cleaned)
+    return " ".join((stripped or cleaned).split())
+
+
+def _in_name(word: str, name_words: list[str]) -> bool:
+    """True if `word` (or a shared stem like sort/sorting) already appears in the name."""
+    return any(
+        w == word or (min(len(w), len(word)) >= 3 and (w.startswith(word) or word.startswith(w)))
+        for w in name_words
+    )
+
+
 def build_query(topic: Topic, language: Language) -> str:
-    query = f"{topic.name} {topic.module} tutorial"
+    """Topic name, plus the module only when it is short and adds new words; deterministic."""
+    name = _clean(topic.name) or topic.name.strip()
+    module = _clean(topic.module)
+    name_words = [w.lower() for w in _WORD.findall(name)]
+    module_words = [w.lower() for w in _WORD.findall(module)]
+    parts = [name]
+    if (
+        module_words
+        and len(module_words) <= MODULE_CONTEXT_MAX_WORDS
+        and not all(_in_name(w, name_words) for w in module_words)
+    ):
+        parts.append(module)
+    query = " ".join([*parts, "tutorial"])
     return f"{query} hindi" if language == "hi" else query
 
 
@@ -183,6 +227,10 @@ async def search_topic(
         "type": "video",
         "maxResults": max_results,
         "q": build_query(topic, language),
+        # Free quality filters: same 100 units per call (YouTube Data API v3 search.list).
+        "order": "relevance",
+        "safeSearch": "moderate",
+        "videoEmbeddable": "true",  # requires type=video
     }
     if language != "both":
         params["relevanceLanguage"] = language
@@ -296,7 +344,52 @@ async def _fetch_videos_batch(
     items = data.get("items")
     if not isinstance(items, list):
         return []
-    return [v for item in items if isinstance(item, dict) and (v := _to_video(item)) is not None]
+    return [
+        v
+        for item in items
+        if isinstance(item, dict) and not _is_broadcast(item) and (v := _to_video(item)) is not None
+    ]
+
+
+def _is_broadcast(item: JSON) -> bool:
+    """Live or upcoming broadcasts have no stable content to cover."""
+    snippet = item.get("snippet")
+    if not isinstance(snippet, dict):
+        return False
+    return snippet.get("liveBroadcastContent") in ("live", "upcoming")
+
+
+def filter_candidates(
+    ids_by_topic: dict[str, list[str]],
+    videos: dict[str, Video],
+    min_views: int,
+    min_duration_s: int = MIN_DURATION_S,
+    fallback_keep: int = FALLBACK_KEEP,
+) -> dict[str, list[str]]:
+    """Drop Shorts/very short videos and low-view videos per topic, keeping search order.
+
+    Ids without metadata are dropped (nothing can be built from them). If filtering would
+    empty a topic, its `fallback_keep` best videos (long enough first, then most viewed) stay,
+    so a weak topic still gets partial coverage instead of none. Pure, no I/O.
+    """
+    out: dict[str, list[str]] = {}
+    for tid, ids in ids_by_topic.items():
+        known = [v for v in dict.fromkeys(ids) if v in videos]
+        kept = [
+            v
+            for v in known
+            if videos[v].duration_s >= min_duration_s and videos[v].views >= min_views
+        ]
+        if not kept and known:
+            best = sorted(
+                known,
+                key=lambda v: (videos[v].duration_s >= min_duration_s, videos[v].views),
+                reverse=True,
+            )[:fallback_keep]
+            chosen = set(best)
+            kept = [v for v in known if v in chosen]
+        out[tid] = kept
+    return out
 
 
 async def fetch_videos(

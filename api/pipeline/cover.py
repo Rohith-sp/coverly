@@ -6,9 +6,16 @@ Rules not fixed by the PRD:
   its `duration_min / q` term is multiplied by 1.2 (the switch penalty is not scaled).
 - A video missing from `quality` gets q = 1.0.
 - Ties on gain/cost go to the lowest segment id.
+- Depth fallback: a topic with no confident tag at its required depth is covered by its deepest
+  confident tag instead (the output TopicRef then carries that lower depth).
+- Minimum watch time: in the cost, a segment counts as at least `min_topic_minutes` long; after
+  pruning, each pick is extended with adjacent segments of its video (topic-tagged neighbour
+  first, else the following one) until it reaches `min_topic_minutes`, the video runs out, or
+  the budget is used up (the last step may take part of a segment).
 """
 
 from collections import defaultdict
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 from schemas import (
@@ -87,20 +94,36 @@ def _add_interval(
 
 
 def _candidates(
-    topics: dict[str, Topic], segments: list[Segment], tags: list[Tag], confidence_min: float
+    topics: dict[str, Topic],
+    segments: list[Segment],
+    tags: list[Tag],
+    confidence_min: float,
+    fallback_tags: Sequence[Tag] = (),
 ) -> tuple[list[_Cand], set[str]]:
-    """Build covering candidates and the set of topics with any confident tag."""
+    """Build covering candidates and the set of topics with any confident tag.
+
+    A topic whose deepest confident tag is below its required depth is covered at that depth.
+    """
     seg_by_id = {s.id: s for s in segments}
+    confident = [
+        t
+        for t in tags
+        if t.topic_id in topics and t.segment_id in seg_by_id and t.confidence >= confidence_min
+    ]
+    best_depth: dict[str, int] = {}
+    for tag in confident:
+        best_depth[tag.topic_id] = max(best_depth.get(tag.topic_id, 0), tag.depth)
     covers: dict[str, dict[str, Depth]] = defaultdict(dict)
-    tagged: set[str] = set()
-    for tag in tags:
-        topic = topics.get(tag.topic_id)
-        if topic is None or tag.segment_id not in seg_by_id or tag.confidence < confidence_min:
-            continue
-        tagged.add(tag.topic_id)
-        if tag.depth >= topic.required_depth:
+    tagged: set[str] = set(best_depth)
+    for tag in confident:
+        needed = min(topics[tag.topic_id].required_depth, best_depth[tag.topic_id])
+        if tag.depth >= needed:
             prev = covers[tag.segment_id].get(tag.topic_id, 0)
             if tag.depth > prev:
+                covers[tag.segment_id][tag.topic_id] = tag.depth
+    for tag in fallback_tags:  # last resort, any confidence, only where nothing else exists
+        if tag.topic_id in topics and tag.topic_id not in tagged and tag.segment_id in seg_by_id:
+            if tag.depth > covers[tag.segment_id].get(tag.topic_id, 0):
                 covers[tag.segment_id][tag.topic_id] = tag.depth
     cands = [
         _Cand(seg_by_id[sid], max(seg_by_id[sid].end_s - seg_by_id[sid].start_s, 0) / 60, cov)
@@ -115,6 +138,7 @@ def _greedy(
     quality: dict[str, float],
     beginner: bool,
     budget_minutes: float | None,
+    min_minutes: float = 0.0,
 ) -> list[_Cand]:
     """Pick segments by max new_covered / cost until nothing that fits gains anything."""
     picked: list[_Cand] = []
@@ -138,7 +162,7 @@ def _greedy(
                 )
                 if total_s + delta_s > budget_s:
                     continue
-            base = c.minutes / quality.get(c.seg.video_id, DEFAULT_QUALITY)
+            base = max(c.minutes, min_minutes) / quality.get(c.seg.video_id, DEFAULT_QUALITY)
             if beginner and any(c.covers[t] == 3 for t in new):
                 base *= BEGINNER_DEEP_MULTIPLIER
             switch = 0.0 if c.seg.video_id in picked_videos else SWITCH_PENALTY_MIN
@@ -173,6 +197,72 @@ def _prune(picked: list[_Cand]) -> list[_Cand]:
             for t in c.covers:
                 count[t] -= 1
     return keep
+
+
+def _extend(
+    picked: list[_Cand],
+    segments: list[Segment],
+    tags: list[Tag],
+    min_minutes: float,
+    budget_minutes: float | None,
+) -> list[_Cand]:
+    """Grow each pick with adjacent same-video segments up to `min_minutes`, within budget."""
+    min_s = min_minutes * 60.0
+    if min_s <= 0 or not picked:
+        return picked
+    by_video: dict[str, list[Segment]] = defaultdict(list)
+    for seg in segments:
+        by_video[seg.video_id].append(seg)
+    for segs in by_video.values():
+        segs.sort(key=lambda s: (s.start_s, s.end_s, s.id))
+    seg_topics: dict[str, set[str]] = defaultdict(set)
+    for tag in tags:
+        seg_topics[tag.segment_id].add(tag.topic_id)
+
+    intervals: dict[str, list[tuple[int, int]]] = defaultdict(list)
+    for c in picked:
+        vid = c.seg.video_id
+        intervals[vid] = _add_interval(intervals[vid], c.seg.start_s, c.seg.end_s)
+    used_s = sum(e - s for ivs in intervals.values() for s, e in ivs)
+    budget_s = None if budget_minutes is None else budget_minutes * 60.0
+
+    out: list[_Cand] = []
+    for c in picked:
+        vid = c.seg.video_id
+        start, end = c.seg.start_s, c.seg.end_s
+        segs = by_video.get(vid, [])
+        left = [s for s in segs if s.end_s <= start]  # nearest last
+        right = [s for s in segs if s.start_s >= end]  # nearest first
+        while end - start < min_s and (left or right):
+            lo, hi = (left[-1] if left else None), (right[0] if right else None)
+            if hi is not None and (lo is None or c.covers.keys() & seg_topics[hi.id]):
+                pick_right = True
+            elif lo is not None and c.covers.keys() & seg_topics[lo.id]:
+                pick_right = False
+            else:
+                pick_right = hi is not None
+            nxt = right.pop(0) if pick_right else left.pop()
+            new_start, new_end = (start, nxt.end_s) if pick_right else (nxt.start_s, end)
+            delta = _incremental_seconds(intervals[vid], new_start, new_end) - (
+                _incremental_seconds(intervals[vid], start, end)
+            )
+            if budget_s is not None and used_s + delta > budget_s:
+                room = int(budget_s - used_s)
+                if room > 0:  # extend as far as fits, then stop
+                    new_start, new_end = (start, end + room) if pick_right else (start - room, end)
+                    delta = _incremental_seconds(intervals[vid], new_start, new_end) - (
+                        _incremental_seconds(intervals[vid], start, end)
+                    )
+                    if used_s + delta <= budget_s:
+                        start, end = new_start, new_end
+                        used_s += delta
+                break
+            start, end = new_start, new_end
+            used_s += delta
+        intervals[vid] = _add_interval(intervals[vid], start, end)
+        seg = c.seg.model_copy(update={"start_s": start, "end_s": end})
+        out.append(_Cand(seg, (end - start) / 60, c.covers))
+    return out
 
 
 def _merge(picked: list[_Cand], topics: dict[str, Topic]) -> list[PlannedRange]:
@@ -219,16 +309,23 @@ def cover(
     level: Level,
     budget_minutes: float | None,
     confidence_min: float,
+    min_topic_minutes: float = 0.0,
+    fallback_tags: Sequence[Tag] = (),
 ) -> CoverResult:
     """Smallest-cost set of ranges covering the plan topics, in syllabus order.
 
     `Topic.required_depth` decides coverage; `level` only toggles the beginner +20% rule.
-    `budget_minutes=None` means unlimited.
+    `budget_minutes=None` means unlimited. `min_topic_minutes` floors each pick's cost and
+    extends each picked range toward that length (0 disables both). `fallback_tags` (e.g.
+    title matches) count at any confidence, only for topics with no confident regular tag.
     """
     by_id = {t.topic_id: t for t in topics}
-    cands, tagged = _candidates(by_id, segments, tags, confidence_min)
-    picked = _greedy(cands, set(by_id), quality, level == "beginner", budget_minutes)
-    ranges = _merge(_prune(picked), by_id)
+    cands, tagged = _candidates(by_id, segments, tags, confidence_min, fallback_tags)
+    picked = _greedy(
+        cands, set(by_id), quality, level == "beginner", budget_minutes, min_topic_minutes
+    )
+    kept = _extend(_prune(picked), segments, tags, min_topic_minutes, budget_minutes)
+    ranges = _merge(kept, by_id)
 
     covered = {t for c in picked for t in c.covers}
     coverable = {t for c in cands for t in c.covers}

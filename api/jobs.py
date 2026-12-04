@@ -398,14 +398,46 @@ def _store_tags(conn: db.Connection, plan_id: str, tags: list[Tag]) -> None:
     conn.commit()
 
 
-def _reason(names: list[str], level: Level, minutes: int) -> str:
-    joined = names[0] if len(names) == 1 else ", ".join(names[:-1]) + f" and {names[-1]}"
-    return f"Covers {joined} at {level} depth in {minutes} min"
+_DEPTH_WORDS: dict[int, str] = {1: "intro", 2: "explained", 3: "in-depth"}
+
+
+def _join(names: list[str]) -> str:
+    return names[0] if len(names) == 1 else ", ".join(names[:-1]) + f" and {names[-1]}"
+
+
+def _reason(
+    names: list[str],
+    level: Level,
+    minutes: int,
+    shallow: list[tuple[str, int]] | None = None,
+    by_title: bool = False,
+) -> str:
+    """Templated reason. `shallow` lists (topic name, depth) covered below the required depth."""
+    if by_title:
+        return (
+            f"Covers {_join(names)} in {minutes} min; "
+            "matched by title; not verified from transcript"
+        )
+    text = f"Covers {_join(names)} at {level} depth in {minutes} min"
+    if shallow:
+        parts = [f"{name} at {_DEPTH_WORDS.get(d, str(d))} depth" for name, d in shallow]
+        text += f"; best available: covers {_join(parts)}"
+    return text
 
 
 def build_items(
-    ranges: list[PlannedRange], videos: dict[str, Video], level: Level
+    ranges: list[PlannedRange],
+    videos: dict[str, Video],
+    level: Level,
+    required: dict[str, int] | None = None,
+    unverified: set[tuple[str, str]] | None = None,
 ) -> list[ResultItem]:
+    """`required` maps topic_id to required depth; topics covered below it are called out.
+
+    `unverified` holds (video_id, topic_id) pairs matched only by title/description.
+    """
+    required = required or {}
+    unverified = unverified or set()
     items: list[ResultItem] = []
     for r in ranges:
         v = videos[r.video_id]
@@ -422,7 +454,13 @@ def build_items(
                 topics=[
                     TopicRef(topic_id=t.topic_id, name=t.name, depth=t.depth) for t in r.topics
                 ],
-                reason=_reason([t.name for t in r.topics], level, minutes),
+                reason=_reason(
+                    [t.name for t in r.topics],
+                    level,
+                    minutes,
+                    [(t.name, t.depth) for t in r.topics if t.depth < required.get(t.topic_id, 0)],
+                    any((r.video_id, t.topic_id) in unverified for t in r.topics),
+                ),
             )
         )
     return items
@@ -469,6 +507,7 @@ async def _fetch_transcripts(
     videos: dict[str, Video],
     language: Language,
     per_topic: int,
+    status: str = "fetching",
 ) -> dict[str, Transcript]:
     """Fetch transcripts until every topic has `per_topic` valid ones or runs out of videos.
 
@@ -531,7 +570,7 @@ async def _fetch_transcripts(
             if len(pending) >= _TRANSCRIPT_BATCH_SIZE:
                 await flush()
             pct = 30 + min(15, 15 * done // max(total, 1))
-            await run.update_throttled("fetching", pct, f"Transcripts {done}/{total}")
+            await run.update_throttled(status, pct, f"Transcripts {done}/{total}")
         if pending:
             await flush()
     finally:
@@ -583,7 +622,7 @@ async def _stage_fetch(
     language: Language,
     cfg: Settings,
     notes: list[str],
-) -> tuple[dict[str, Video], dict[str, Transcript]]:
+) -> tuple[dict[str, list[str]], dict[str, Video], dict[str, Transcript]]:
     all_ids = list(dict.fromkeys(v for ids in ids_by_topic.values() for v in ids))
     await run.update("fetching", 22, f"Fetching {len(all_ids)} videos")
     videos = await asyncio.to_thread(_with_conn, lambda c: _load_videos(c, all_ids))
@@ -603,6 +642,7 @@ async def _stage_fetch(
             videos.update({v.id: v for v in vout.videos})
             if vout.quota_exceeded:
                 notes.append("YouTube quota exceeded")
+    ids_by_topic = search.filter_candidates(ids_by_topic, videos, cfg.min_video_views)
     await run.update("fetching", 30, f"{len(videos)} videos")
     trs = await _fetch_transcripts(run, ids_by_topic, videos, language, cfg.tag_videos_per_topic)
     videos = {
@@ -610,7 +650,7 @@ async def _stage_fetch(
         for k, v in videos.items()
     }
     run.stage_done("fetch")
-    return videos, trs
+    return ids_by_topic, videos, trs
 
 
 async def _stage_tag(
@@ -621,8 +661,11 @@ async def _stage_tag(
     chosen: list[Segment],
     cfg: Settings,
     notes: list[str],
+    pct: tuple[int, int] = (45, 85),
 ) -> list[Tag]:
-    await run.update("tagging", 45, f"Tagging {len(chosen)} segments")
+    """Tag `chosen` against `topics`; tags are stored by the caller once all passes ran."""
+    lo, hi = pct
+    await run.update("tagging", lo, f"Tagging {len(chosen)} segments")
     tags: list[Tag] = []
     if not cfg.groq_api_keys:
         notes.append("no GROQ_API_KEY configured, tagging skipped")
@@ -631,8 +674,9 @@ async def _stage_tag(
         async def on_batch(done: int, total: int) -> None:
             # Per-batch progress doubles as the job heartbeat: a rate-limited tagging stage can
             # run for many minutes, and a silent job is reported stale (failed) by GET /jobs.
-            pct = 45 + 40 * done // max(total, 1)
-            await run.update_throttled("tagging", pct, f"Tagged {done}/{total} batches")
+            await run.update_throttled(
+                "tagging", lo + (hi - lo) * done // max(total, 1), f"Tagged {done}/{total} batches"
+            )
 
         try:
             tout = await tag.tag_segments(client, topics, chosen, cfg, on_batch=on_batch)
@@ -644,7 +688,6 @@ async def _stage_tag(
             run.tokens += tout.tokens
             if tout.failed_batches:
                 notes.append(f"{tout.failed_batches} tag batches failed")
-    await asyncio.to_thread(_with_conn, lambda c: _store_tags(c, plan_id, tags))
     run.stage_done("tag")
     return tags
 
@@ -658,8 +701,11 @@ async def _stage_optimize(
     quality: dict[str, float],
     videos: dict[str, Video],
     cfg: Settings,
+    fallback_tags: list[Tag] | None = None,
 ) -> ResultOut:
     level = cast(Level, plan["level"])
+    fallback_tags = fallback_tags or []
+    seg_video = {s.id: s.video_id for s in segments}
     await run.update("optimizing", 85, "Choosing the smallest set of videos")
     res = await asyncio.to_thread(  # CPU-bound: keep the event loop free for API requests
         cover.cover,
@@ -670,11 +716,19 @@ async def _stage_optimize(
         level,
         plan["budget_minutes"],
         cfg.tag_confidence_min,
+        cfg.min_topic_minutes,
+        fallback_tags,
     )
     total = round(sum(r.end_s - r.start_s for r in res.ranges) / 60)
     run.stage_done("optimize")
     return ResultOut(
-        items=build_items(res.ranges, videos, level),
+        items=build_items(
+            res.ranges,
+            videos,
+            level,
+            {t.topic_id: t.required_depth for t in topics},
+            {(seg_video.get(t.segment_id, ""), t.topic_id) for t in fallback_tags},
+        ),
         uncovered=res.uncovered,
         total_minutes=total,
         coverage=Coverage(covered=len(topics) - len(res.uncovered), total=len(topics)),
@@ -699,15 +753,69 @@ async def _pipeline(
     language = cast(Language, plan["language"])
     notes: list[str] = []
     ids_by_topic = await _stage_search(run, client, topics, language, cfg, notes)
-    videos, trs = await _stage_fetch(run, client, ids_by_topic, language, cfg, notes)
+    ids_by_topic, videos, trs = await _stage_fetch(run, client, ids_by_topic, language, cfg, notes)
     segments = await asyncio.to_thread(_build_segments, videos, trs, cfg.segment_window_seconds)
     await asyncio.to_thread(_with_conn, lambda c: _store_segments(c, segments))
     quality = score.quality_scores(list(videos.values()))
+    per_topic = cfg.tag_videos_per_topic
     chosen = await asyncio.to_thread(
-        tag.select_segments, topics, ids_by_topic, quality, segments, cfg.tag_videos_per_topic
+        tag.select_segments, topics, ids_by_topic, quality, segments, per_topic
     )
-    tags = await _stage_tag(run, client, plan_id, topics, chosen, cfg, notes)
-    result = await _stage_optimize(run, plan, topics, segments, tags, quality, videos, cfg)
+    tags = await _stage_tag(run, client, plan_id, topics, chosen, cfg, notes, (45, 75))
+
+    # Second pass (max one): next-ranked videos for topics the first pass left uncovered.
+    level = cast(Level, plan["level"])
+    first = await asyncio.to_thread(
+        cover.cover,
+        topics,
+        segments,
+        tags,
+        quality,
+        level,
+        plan["budget_minutes"],
+        cfg.tag_confidence_min,
+        cfg.min_topic_minutes,
+    )
+    retry_ids = {u.topic_id for u in first.uncovered if u.reason != "over budget"}
+    retry = [t for t in topics if t.topic_id in retry_ids]
+    if retry and cfg.groq_api_keys:
+        sub_ids = {t.topic_id: ids_by_topic.get(t.topic_id, []) for t in retry}
+        tagged_videos = frozenset(tag.top_videos(sub_ids, quality, per_topic))
+        trs.update(
+            await _fetch_transcripts(run, sub_ids, videos, language, 2 * per_topic, "tagging")
+        )
+        videos = {
+            k: v.model_copy(update={"has_transcript": k in trs and trs[k].source != "none"})
+            for k, v in videos.items()
+        }
+        known = {s.video_id for s in segments}
+        new_segments = await asyncio.to_thread(
+            _build_segments,
+            {k: v for k, v in videos.items() if k not in known},
+            trs,
+            cfg.segment_window_seconds,
+        )
+        await asyncio.to_thread(_with_conn, lambda c: _store_segments(c, new_segments))
+        segments = segments + new_segments
+        quality = score.quality_scores(list(videos.values()))
+        chosen2 = tag.select_segments(
+            retry, sub_ids, quality, segments, per_topic, exclude_videos=tagged_videos
+        )
+        if chosen2:
+            tags = tags + await _stage_tag(
+                run, client, plan_id, retry, chosen2, cfg, notes, (75, 84)
+            )
+    await asyncio.to_thread(_with_conn, lambda c: _store_tags(c, plan_id, tags))
+
+    # Last resort: title/description matches for topics with no confident tag (not stored).
+    confident = {t.topic_id for t in tags if t.confidence >= cfg.tag_confidence_min}
+    ranked_ids = {
+        tid: sorted(ids, key=lambda v: -quality.get(v, 0.0)) for tid, ids in ids_by_topic.items()
+    }
+    title_segs, title_tags = tag.title_matches(topics, ranked_ids, videos, confident)
+    result = await _stage_optimize(
+        run, plan, topics, segments + title_segs, tags, quality, videos, cfg, title_tags
+    )
     run.message = ("Done. " + "; ".join(notes)) if notes else "Done"
     return result
 

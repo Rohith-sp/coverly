@@ -595,3 +595,74 @@ def test_transcript_fallback_does_not_wait_for_slow_fetches(
 
     trs = asyncio.run(go())
     assert trs["b"].source == "manual" and trs["c"].source == "manual"
+
+
+def test_second_pass_tags_next_videos_for_uncovered_topics(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from config import get_settings
+
+    monkeypatch.setenv("TAG_VIDEOS_PER_TOPIC", "1")
+    get_settings.cache_clear()
+    calls: list[set[str]] = []
+
+    async def two_ids(
+        _c: object, _k: str, topics: list[object], _l: str, _m: int
+    ) -> search.SearchOutcome:
+        ids = {getattr(t, "topic_id"): ["v1", "v2"] for t in topics}  # noqa: B009
+        return search.SearchOutcome(ids, 100 * len(topics), False)
+
+    async def only_v2(
+        _c: object, topics: list[object], segs: list[Segment], _s: object = None, **_kw: object
+    ) -> tag.TagOutcome:
+        calls.append({s.video_id for s in segs})
+        tags = [
+            Tag(segment_id=s.id, topic_id=getattr(t, "topic_id"), depth=2, confidence=0.9)  # noqa: B009
+            for s in segs
+            if s.video_id == "v2"
+            for t in topics
+        ]
+        return tag.TagOutcome(tags, 1, 0)
+
+    monkeypatch.setattr(search, "search_topics", two_ids)
+    monkeypatch.setattr(tag, "tag_segments", only_v2)
+    pid = _plan(client)
+    assert _run(client, pid)["status"] == "done"
+    assert calls == [{"v1"}, {"v2"}]  # one extra pass, next-ranked video only
+    res = client.get(f"/plans/{pid}/result").json()
+    assert res["coverage"] == {"covered": 2, "total": 2}
+
+
+def test_title_match_last_resort_reason(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def no_tags(*_a: object, **_kw: object) -> tag.TagOutcome:
+        return tag.TagOutcome([], 0, 0)
+
+    async def titled(_c: object, _k: str, ids: list[str]) -> search.VideosOutcome:
+        vids = [_video(i).model_copy(update={"title": "Topic 0 full course"}) for i in ids]
+        return search.VideosOutcome(vids, 1, False)
+
+    monkeypatch.setattr(tag, "tag_segments", no_tags)
+    monkeypatch.setattr(search, "fetch_videos", titled)
+    pid = _plan(client)
+    assert _run(client, pid)["status"] == "done"
+    res = client.get(f"/plans/{pid}/result").json()
+    # "Topic 1" needs the word "1" in the title too, so only Topic 0 matches.
+    assert [u["topic_id"] for u in res["uncovered"]] == ["t1"]
+    assert "matched by title; not verified from transcript" in res["items"][0]["reason"]
+
+
+def test_reason_mentions_best_available_depth() -> None:
+    from schemas import PlannedRange, TopicRef
+
+    r = PlannedRange(
+        video_id="v1",
+        start_s=0,
+        end_s=600,
+        topics=[TopicRef(topic_id="t0", name="JWT", depth=1)],
+    )
+    items = jobs.build_items([r], {"v1": _video("v1")}, "deep", {"t0": 3})
+    assert items[0].reason == (
+        "Covers JWT at deep depth in 10 min; best available: covers JWT at intro depth"
+    )

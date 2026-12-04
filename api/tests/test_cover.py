@@ -63,11 +63,68 @@ def test_no_candidates_found() -> None:
     assert _reasons(res) == {"t1": "no candidates found", "t2": "no candidates found"}
 
 
-def test_below_required_depth() -> None:
+def test_depth_fallback_covers_with_best_available_tag() -> None:
+    a0, b0, c0 = _seg("a", 0, 0, 60), _seg("b", 0, 0, 60), _seg("c", 0, 0, 60)
+    tags = [
+        _tag(a0, "t0", depth=1),
+        _tag(b0, "t0", depth=2),
+        _tag(c0, "t0", depth=2, conf=0.3),  # too unsure to count
+    ]
+    res = _run(_topics(1, depth=3), [a0, b0, c0], tags)
+    assert res.uncovered == []
+    assert _ranges(res) == [("b", 0, 60)]
+    assert res.ranges[0].topics[0].depth == 2  # carries the lower depth
+
+
+def test_depth_fallback_not_used_when_required_depth_exists() -> None:
+    a0, b0 = _seg("a", 0, 0, 60), _seg("b", 0, 0, 600)
+    tags = [_tag(a0, "t0", depth=1), _tag(b0, "t0", depth=2)]
+    res = _run(_topics(1, depth=2), [a0, b0], tags)
+    assert _ranges(res) == [("b", 0, 600)]
+
+
+def test_low_confidence_only_is_no_candidates() -> None:
     a0 = _seg("a", 0, 0, 60)
-    res = _run(_topics(1, depth=2), [a0], [_tag(a0, "t0", depth=1)])
-    assert res.ranges == []
-    assert _reasons(res) == {"t0": "below required depth"}
+    res = _run(_topics(1, depth=2), [a0], [_tag(a0, "t0", depth=1, conf=0.2)])
+    assert _reasons(res) == {"t0": "no candidates found"}
+
+
+def test_min_minutes_extends_toward_tagged_neighbour_then_forward() -> None:
+    segs = [_seg("a", i, i * 240, (i + 1) * 240) for i in range(6)]  # 24 min video
+    tags = [_tag(segs[2], "t0"), _tag(segs[1], "t0", depth=1, conf=0.1)]  # any conf counts
+    res = cover(_topics(1), segs, tags, {}, "interview", None, MIN_CONF, 10)
+    # pick a_02 [480,720); left neighbour tagged -> [240,720); then forward to 12 min
+    assert _ranges(res) == [("a", 240, 960)]
+
+
+def test_min_minutes_short_video_takes_whole_video() -> None:
+    segs = [_seg("a", i, i * 120, (i + 1) * 120) for i in range(3)]  # 6 min video
+    res = cover(_topics(1), segs, [_tag(segs[1], "t0")], {}, "interview", None, MIN_CONF, 10)
+    assert _ranges(res) == [("a", 0, 360)]
+
+
+def test_min_minutes_extension_respects_budget() -> None:
+    segs = [_seg("a", i, i * 240, (i + 1) * 240) for i in range(6)]
+    res = cover(_topics(1), segs, [_tag(segs[0], "t0")], {}, "interview", 7, MIN_CONF, 10)
+    assert _ranges(res) == [("a", 0, 420)]  # 4 min pick + 3 min partial extension = budget
+
+
+def test_min_minutes_overlapping_extensions_merge() -> None:
+    segs = [_seg("a", i, i * 240, (i + 1) * 240) for i in range(4)]
+    tags = [_tag(segs[0], "t0"), _tag(segs[1], "t1")]
+    res = cover(_topics(2), segs, tags, {}, "interview", None, MIN_CONF, 10)
+    assert _ranges(res) == [("a", 0, 960)]
+
+
+def test_min_minutes_cost_floor_prefers_substantial_video() -> None:
+    clip = _seg("clip", 0, 0, 120)  # 2-min clip, higher quality
+    long = _seg("long", 0, 0, 480)  # 8-min explanation
+    tags = [_tag(clip, "t0"), _tag(long, "t0")]
+    q = {"clip": 1.0, "long": 1.2}
+    no_floor = cover(_topics(1), [clip, long], tags, q, "interview", None, MIN_CONF)
+    floor = cover(_topics(1), [clip, long], tags, q, "interview", None, MIN_CONF, 10)
+    assert _ranges(no_floor) == [("clip", 0, 120)]
+    assert _ranges(floor) == [("long", 0, 480)]
 
 
 def test_budget_skips_long_segment_and_reports_over_budget() -> None:
@@ -210,3 +267,15 @@ def test_tie_break_orders_numeric_suffix_past_100() -> None:
     assert s99.id == "a_99" and s100.id == "a_100"
     res = _run(_topics(1), [s100, s99], [_tag(s100, "t0"), _tag(s99, "t0")])
     assert _ranges(res) == [("a", 0, 60)]
+
+
+def test_fallback_tags_only_for_topics_without_confident_tags() -> None:
+    a0, t0 = _seg("a", 0, 0, 300), _seg("b", 0, 0, 600)
+    title = Tag(segment_id=t0.id, topic_id="t1", depth=1, confidence=0.5)
+    ignored = Tag(segment_id=t0.id, topic_id="t0", depth=1, confidence=0.5)
+    res = cover(
+        _topics(2), [a0, t0], [_tag(a0, "t0")], {}, "interview", None, MIN_CONF, 0, [title, ignored]
+    )
+    assert res.uncovered == []
+    assert _ranges(res) == [("a", 0, 300), ("b", 0, 600)]
+    assert [t.topic_id for t in res.ranges[1].topics] == ["t1"]

@@ -8,7 +8,7 @@ import pytest
 
 from pipeline import search
 from pipeline.search import QuotaExceededError
-from schemas import Topic
+from schemas import Topic, Video
 
 FIX = Path(__file__).parent / "fixtures"
 
@@ -36,6 +36,62 @@ def test_build_query() -> None:
     assert search.build_query(t, "en") == "JWT 0 Auth tutorial"
     assert search.build_query(t, "both") == "JWT 0 Auth tutorial"
     assert search.build_query(t, "hi") == "JWT 0 Auth tutorial hindi"
+
+
+@pytest.mark.parametrize(
+    ("module", "name", "expected"),
+    [
+        (
+            "Module 3: Advanced Authentication and Authorization",
+            "JWT",
+            "JWT tutorial",
+        ),  # long module
+        ("Sorting", "Merge Sort", "Merge Sort tutorial"),  # module adds nothing new
+        ("Unit 2 - Graphs", "1.2 Introduction to BFS", "BFS Graphs tutorial"),
+        ("Web", "Overview of", "Overview of Web tutorial"),  # filler-only name kept
+        ("C++", "What is a pointer", "pointer C++ tutorial"),
+    ],
+)
+def test_build_query_cleanup(module: str, name: str, expected: str) -> None:
+    t = Topic(topic_id="t0", module=module, name=name, position=0, required_depth=1)
+    assert search.build_query(t, "en") == expected
+
+
+def _v(vid: str, duration_s: int, views: int) -> Video:
+    return Video(
+        id=vid,
+        title=vid,
+        channel_id="c",
+        channel_title="C",
+        duration_s=duration_s,
+        views=views,
+        likes=0,
+        published_at=None,
+        description="",
+    )
+
+
+def test_filter_candidates_drops_shorts_and_low_views() -> None:
+    videos = {
+        "good": _v("good", 600, 50_000),
+        "short": _v("short", 59, 9_000_000),
+        "unpop": _v("unpop", 900, 120),
+    }
+    out = search.filter_candidates({"t0": ["short", "unpop", "good", "nometa"]}, videos, 1000)
+    assert out == {"t0": ["good"]}
+
+
+def test_filter_candidates_fallback_keeps_best_few_in_search_order() -> None:
+    videos = {
+        "a": _v("a", 30, 5_000_000),
+        "b": _v("b", 600, 10),
+        "c": _v("c", 900, 500),
+        "d": _v("d", 400, 200),
+        "e": _v("e", 300, 50),
+    }
+    out = search.filter_candidates({"t0": ["a", "b", "c", "d", "e"], "t1": []}, videos, 1000)
+    # long-enough first, then by views: c, d, e; Short "a" loses despite views
+    assert out == {"t0": ["c", "d", "e"], "t1": []}
 
 
 @pytest.mark.parametrize(
@@ -76,6 +132,9 @@ async def test_one_search_per_topic_and_quota() -> None:
     assert p["maxResults"] == "10"
     assert p["relevanceLanguage"] == "hi"
     assert "videoCaption" not in p
+    assert p["order"] == "relevance"
+    assert p["safeSearch"] == "moderate"
+    assert p["videoEmbeddable"] == "true"
 
 
 @pytest.mark.anyio
@@ -333,3 +392,27 @@ async def test_malformed_json_and_non_dict_ids_handled_safely() -> None:
         out = await search.search_topics(c, "K", [_topic(0)], "en", 10)
     assert out.video_ids == {"t0": [VID]}
     assert search.CONCURRENCY == 16
+
+
+@pytest.mark.anyio
+async def test_live_and_upcoming_broadcasts_dropped() -> None:
+    def item(vid: str, live: str) -> dict[str, object]:
+        return {
+            "id": vid,
+            "snippet": {"title": vid, "liveBroadcastContent": live},
+            "contentDetails": {"duration": "PT10M"},
+            "statistics": {"viewCount": "5000"},
+        }
+
+    page = {
+        "items": [
+            item("liveVideo01", "live"),
+            item("upcoming001", "upcoming"),
+            item("normalVid01", "none"),
+        ]
+    }
+
+    async with _client(lambda req: httpx.Response(200, json=page)) as c:
+        out = await search.fetch_videos(c, "K", ["liveVideo01", "upcoming001", "normalVid01"])
+    assert [v.id for v in out.videos] == ["normalVid01"]
+    assert out.quota_units == 1
