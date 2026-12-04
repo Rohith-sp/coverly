@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 import Link from "next/link";
 import { btn2Cls, btnCls, cardCls, chipCls, eyebrowCls } from "@/components/ui";
+import { ProductDemo } from "@/components/ProductDemo";
 import { getViewer } from "@/lib/supabase/viewer";
 
 export const metadata: Metadata = {
@@ -190,6 +191,19 @@ export default async function LandingPage() {
           </div>
         </div>
         <Preview />
+      </section>
+
+      <section aria-labelledby="demo-heading" className="mx-auto w-full max-w-4xl space-y-6">
+        <div className="max-w-2xl space-y-2">
+          <p className={eyebrowCls}>See it work</p>
+          <h2 id="demo-heading" className="font-display text-3xl font-semibold tracking-tight text-ink">
+            From syllabus to watch list in four steps
+          </h2>
+          <p className="sr-only">
+            An animated example: a syllabus is pasted, topics are reviewed, videos are searched, and a watch list with timestamp ranges appears.
+          </p>
+        </div>
+        <ProductDemo />
       </section>
 
       <section id="how" aria-labelledby="how-heading" className="scroll-mt-24 space-y-8">
