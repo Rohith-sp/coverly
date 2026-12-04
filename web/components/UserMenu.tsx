@@ -64,6 +64,9 @@ export function UserMenu({ initialEmail, authConfigured }: UserMenuProps) {
       <span title={email} className="hidden max-w-[180px] truncate text-xs text-ink-3 sm:inline">
         {email}
       </span>
+      <Link href="/settings" className="rounded-lg px-2 py-1.5 text-xs font-medium text-ink-2 hover:bg-surface-2 hover:text-ink">
+        Settings
+      </Link>
       <button
         type="button"
         disabled={busy}

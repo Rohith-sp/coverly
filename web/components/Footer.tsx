@@ -27,6 +27,11 @@ export function Footer() {
               </Link>
             </li>
             <li>
+              <Link href="/settings" className={linkCls}>
+                Settings
+              </Link>
+            </li>
+            <li>
               <a href="#" className={linkCls}>
                 GitHub
               </a>

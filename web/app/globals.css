@@ -1,68 +1,53 @@
 @import "tailwindcss";
 
-/* Design tokens. Light = warm paper, dark = warm charcoal. Swapped by prefers-color-scheme. */
+/* Design tokens: one definition per token via light-dark(). Light = warm paper, dark = warm charcoal.
+   color-scheme follows the OS by default; html[data-theme] (set by the pre-paint script) forces a mode. */
 :root {
   color-scheme: light dark;
-  --bg: #f7f5f0;
-  --surface: #ffffff;
-  --surface-2: #f1eee7;
-  --line: #e4dfd3;
-  --line-strong: #cdc6b6;
-  --ink: #1b1a17;
-  --ink-2: #4a463e;
-  --ink-3: #6b665b;
-  --accent: #c2410c;
-  --accent-hover: #9a3412;
-  --accent-ink: #ffffff;
-  --accent-soft: #fdeee4;
-  --accent-line: #f3c7ab;
-  --ok: #15803d;
-  --ok-soft: #e7f4ea;
-  --ok-line: #b9dfc2;
-  --warn: #92600a;
-  --warn-soft: #fbf1d9;
-  --warn-line: #ecd596;
-  --bad: #b91c1c;
-  --bad-soft: #fceaea;
-  --bad-line: #f1bcbc;
-  --info: #1d4ed8;
-  --info-soft: #e8eefc;
-  --info-line: #bccaf3;
-  --glow: rgb(194 65 12 / 0.07);
-  --shadow-1: 0 1px 2px rgb(40 30 10 / 0.05), 0 6px 20px -12px rgb(40 30 10 / 0.12);
-  --shadow-2: 0 2px 4px rgb(40 30 10 / 0.06), 0 18px 40px -16px rgb(40 30 10 / 0.2);
+  --bg: light-dark(#f7f5f0, #100f0d);
+  --surface: light-dark(#ffffff, #1a1815);
+  --surface-2: light-dark(#f1eee7, #23201c);
+  --line: light-dark(#e4dfd3, #302c26);
+  --line-strong: light-dark(#cdc6b6, #463f35);
+  --ink: light-dark(#1b1a17, #f3efe6);
+  --ink-2: light-dark(#4a463e, #cbc5b8);
+  --ink-3: light-dark(#6b665b, #9c9587);
+  --accent: light-dark(#c2410c, #fb8a4c);
+  --accent-hover: light-dark(#9a3412, #fda26e);
+  --accent-ink: light-dark(#ffffff, #1a0e06);
+  --accent-soft: light-dark(#fdeee4, #2b1a10);
+  --accent-line: light-dark(#f3c7ab, #5c3519);
+  --ok: light-dark(#15803d, #4ade80);
+  --ok-soft: light-dark(#e7f4ea, #12261a);
+  --ok-line: light-dark(#b9dfc2, #1f4a2c);
+  --warn: light-dark(#92600a, #f5c542);
+  --warn-soft: light-dark(#fbf1d9, #2a2410);
+  --warn-line: light-dark(#ecd596, #5a4a14);
+  --bad: light-dark(#b91c1c, #f87171);
+  --bad-soft: light-dark(#fceaea, #2d1514);
+  --bad-line: light-dark(#f1bcbc, #6b2623);
+  --info: light-dark(#1d4ed8, #8fb0ff);
+  --info-soft: light-dark(#e8eefc, #141d33);
+  --info-line: light-dark(#bccaf3, #2c3f73);
+  --glow: light-dark(rgb(194 65 12 / 0.07), rgb(251 138 76 / 0.08));
+  --shadow-1: 0 1px 2px light-dark(rgb(40 30 10 / 0.05), rgb(0 0 0 / 0.4)), 0 6px 20px -12px light-dark(rgb(40 30 10 / 0.12), rgb(0 0 0 / 0.6));
+  --shadow-2: 0 2px 4px light-dark(rgb(40 30 10 / 0.06), rgb(0 0 0 / 0.5)), 0 18px 40px -16px light-dark(rgb(40 30 10 / 0.2), rgb(0 0 0 / 0.7));
+}
+:root[data-theme="light"] {
+  color-scheme: light;
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
 }
 
-@media (prefers-color-scheme: dark) {
-  :root {
-    --bg: #100f0d;
-    --surface: #1a1815;
-    --surface-2: #23201c;
-    --line: #302c26;
-    --line-strong: #463f35;
-    --ink: #f3efe6;
-    --ink-2: #cbc5b8;
-    --ink-3: #9c9587;
-    --accent: #fb8a4c;
-    --accent-hover: #fda26e;
-    --accent-ink: #1a0e06;
-    --accent-soft: #2b1a10;
-    --accent-line: #5c3519;
-    --ok: #4ade80;
-    --ok-soft: #12261a;
-    --ok-line: #1f4a2c;
-    --warn: #f5c542;
-    --warn-soft: #2a2410;
-    --warn-line: #5a4a14;
-    --bad: #f87171;
-    --bad-soft: #2d1514;
-    --bad-line: #6b2623;
-    --info: #8fb0ff;
-    --info-soft: #141d33;
-    --info-line: #2c3f73;
-    --glow: rgb(251 138 76 / 0.08);
-    --shadow-1: 0 1px 2px rgb(0 0 0 / 0.4), 0 6px 20px -12px rgb(0 0 0 / 0.6);
-    --shadow-2: 0 2px 4px rgb(0 0 0 / 0.5), 0 18px 40px -16px rgb(0 0 0 / 0.7);
+@custom-variant dark {
+  &:where([data-theme="dark"], [data-theme="dark"] *) {
+    @slot;
+  }
+  @media (prefers-color-scheme: dark) {
+    &:where(:root:not([data-theme]) *) {
+      @slot;
+    }
   }
 }
 
@@ -205,6 +190,14 @@ body {
     transition-duration: 0.001ms !important;
     scroll-behavior: auto !important;
   }
+}
+html[data-motion="reduce"] *,
+html[data-motion="reduce"] *::before,
+html[data-motion="reduce"] *::after {
+  animation-duration: 0.001ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.001ms !important;
+  scroll-behavior: auto !important;
 }
 
 @media print {

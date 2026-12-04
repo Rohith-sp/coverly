@@ -7,6 +7,8 @@ import { UserMenu } from "@/components/UserMenu";
 import { getViewer } from "@/lib/supabase/viewer";
 import { Footer } from "@/components/Footer";
 import { btnGhostCls } from "@/components/ui";
+import { ThemeToggle } from "@/components/ThemeToggle";
+import { PRE_PAINT_SCRIPT } from "@/lib/prefs";
 import "./globals.css";
 
 export const metadata: Metadata = {
@@ -37,7 +39,10 @@ export default async function RootLayout({ children }: LayoutProps<"/">) {
   const showPlans = signedIn;
 
   return (
-    <html lang="en" className="h-full antialiased">
+    <html lang="en" className="h-full antialiased" suppressHydrationWarning>
+      <head>
+        <script dangerouslySetInnerHTML={{ __html: PRE_PAINT_SCRIPT }} />
+      </head>
       <body className="flex min-h-full flex-col">
         <a
           href="#main"
@@ -65,6 +70,7 @@ export default async function RootLayout({ children }: LayoutProps<"/">) {
               <Link href="/about" className={btnGhostCls}>
                 About
               </Link>
+              <ThemeToggle />
               <UserMenu
                 key={email ?? "guest"}
                 initialEmail={email}

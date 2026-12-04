@@ -1,6 +1,6 @@
 "use client";
 
-import { useId, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
@@ -11,6 +11,7 @@ import {
   type Language,
   type Level,
 } from "@/lib/api";
+import { loadPlanDefaults } from "@/lib/prefs";
 import { ErrorBox } from "@/components/ErrorBox";
 import { btn2Cls, btnCls, btnGhostCls, cardCls, inputCls } from "@/components/ui";
 
@@ -85,6 +86,14 @@ export function NewPlanForm() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [needsAuth, setNeedsAuth] = useState(false);
+
+  useEffect(() => {
+    const d = loadPlanDefaults();
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- prefill from localStorage after hydration
+    if (d.level) setLevel(d.level);
+    if (d.language) setLanguage(d.language);
+    if (d.budgetHours) setBudget(d.budgetHours);
+  }, []);
 
   const budgetCheck = validateBudget(budget);
   const budgetInvalid = budget.trim() !== "" && budgetCheck.error !== null;
