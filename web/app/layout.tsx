@@ -59,6 +59,11 @@ export default async function RootLayout({ children }: LayoutProps<"/">) {
               </span>
             </Link>
             <nav aria-label="Primary" className="flex items-center gap-1 sm:gap-2">
+              {(showPlans || !authConfigured) && (
+                <Link href="/today" className={btnGhostCls}>
+                  Today
+                </Link>
+              )}
               {showPlans && (
                 <Link href="/plans" className={btnGhostCls}>
                   My plans

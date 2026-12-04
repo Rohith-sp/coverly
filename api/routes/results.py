@@ -5,6 +5,7 @@ from fastapi import APIRouter, Depends, HTTPException, Path
 from pydantic import TypeAdapter
 
 import db
+import study
 from auth import CurrentUser
 from db import get_conn
 from schemas import Coverage, ResultItem, ResultOut, UncoveredTopic
@@ -37,9 +38,18 @@ def get_result(
         raise HTTPException(404, "No result yet")
     total = int(r["total_topics"])
     uncovered = _UNCOVERED.validate_python(json.loads(r["uncovered_json"]))
+    items = _ITEMS.validate_python(json.loads(r["items_json"]))
+    ukey = study.user_key(user)
+    progress = study.load_progress(conn, ukey, plan_id)
+    current = {study.item_key(i) for i in items}
+    progress = {k: v for k, v in progress.items() if k in current}  # orphans are ignored
+    cal = study.load_calibration(conn, ukey)
     return ResultOut(
-        items=_ITEMS.validate_python(json.loads(r["items_json"])),
+        items=items,
         uncovered=uncovered,
         total_minutes=r["total_minutes"],
         coverage=Coverage(covered=total - len(uncovered), total=total),
+        progress=list(progress.values()),
+        summary=study.summarize(items, progress, cal.ratio),
+        calibration=cal,
     )

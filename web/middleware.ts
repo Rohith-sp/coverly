@@ -44,7 +44,10 @@ export async function middleware(request: NextRequest) {
 
   const { pathname, search } = request.nextUrl;
 
-  if (!user && (pathname === "/plans" || pathname.startsWith("/plans/"))) {
+  if (
+    !user &&
+    (pathname === "/plans" || pathname.startsWith("/plans/") || pathname === "/today")
+  ) {
     const loginUrl = request.nextUrl.clone();
     loginUrl.pathname = "/login";
     loginUrl.search = "";

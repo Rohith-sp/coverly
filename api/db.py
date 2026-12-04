@@ -111,6 +111,40 @@ CREATE TABLE IF NOT EXISTS results (
     total_minutes INTEGER NOT NULL,
     created_at {ts} NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
+
+CREATE TABLE IF NOT EXISTS item_progress (
+    user_key TEXT NOT NULL,
+    plan_id TEXT NOT NULL REFERENCES plans(id) ON DELETE CASCADE,
+    item_key TEXT NOT NULL,
+    status TEXT NOT NULL,
+    minutes_spent INTEGER,
+    note TEXT,
+    position_s INTEGER,
+    done_at {ts},
+    updated_at {ts} NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (user_key, plan_id, item_key)
+);
+CREATE INDEX IF NOT EXISTS idx_item_progress_user_done ON item_progress(user_key, done_at);
+
+CREATE TABLE IF NOT EXISTS user_calibration (
+    user_key TEXT PRIMARY KEY,
+    ratio REAL NOT NULL,
+    samples INTEGER NOT NULL DEFAULT 0,
+    updated_at {ts} NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS plan_schedules (
+    user_key TEXT NOT NULL,
+    plan_id TEXT NOT NULL REFERENCES plans(id) ON DELETE CASCADE,
+    mode TEXT NOT NULL,
+    target_date TEXT,
+    hours_per_week REAL,
+    study_days TEXT NOT NULL,
+    session_minutes INTEGER NOT NULL,
+    anchor_date TEXT NOT NULL,
+    updated_at {ts} NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (user_key, plan_id)
+);
 """
 
 _PLANS_USER_INDEX = "CREATE INDEX IF NOT EXISTS idx_plans_user ON plans(user_id);"

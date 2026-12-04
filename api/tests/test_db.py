@@ -21,6 +21,9 @@ EXPECTED = {
     "segment_tags",
     "search_cache",
     "results",
+    "item_progress",
+    "user_calibration",
+    "plan_schedules",
 }
 
 

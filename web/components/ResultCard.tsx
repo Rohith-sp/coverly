@@ -1,4 +1,5 @@
-import type { Depth, ResultItem } from "@/lib/api";
+import type { ReactNode } from "react";
+import type { Depth, ProgressStatus, ResultItem } from "@/lib/api";
 import {
   DEPTH_NAMES,
   fmtClipDuration,
@@ -24,7 +25,23 @@ function Pips({ depth }: { depth: Depth }) {
   );
 }
 
-export function ResultCard({ item, index }: { item: ResultItem; index: number }) {
+const STATUS_BADGE: Record<Exclude<ProgressStatus, "todo">, { label: string; cls: string }> = {
+  done: { label: "Done", cls: "border-ok-line bg-ok-soft text-ok" },
+  skipped: { label: "Skipped", cls: "border-line-strong bg-surface-2 text-ink-3" },
+};
+
+export function ResultCard({
+  item,
+  index,
+  status = "todo",
+  controls,
+}: {
+  item: ResultItem;
+  index: number;
+  status?: ProgressStatus;
+  /** Interactive progress controls (rendered above the card-wide link). */
+  controls?: ReactNode;
+}) {
   const start = Math.max(0, item.start_s);
   const end = Math.max(start, item.end_s);
   const link = startLink(item);
@@ -46,7 +63,10 @@ export function ResultCard({ item, index }: { item: ResultItem; index: number })
 
   return (
     <li
-      className={`${cardCls} group relative flex flex-col gap-4 p-4 transition-[border-color,box-shadow] hover:border-accent-line hover:shadow-pop sm:flex-row sm:p-5`}
+      id={`item-${index + 1}`}
+      className={`${cardCls} group relative flex scroll-mt-24 flex-col gap-4 p-4 transition-[border-color,box-shadow,opacity] hover:border-accent-line hover:shadow-pop sm:flex-row sm:p-5 ${
+        status === "todo" ? "" : "opacity-75"
+      }`}
     >
       <div className="relative aspect-video w-full shrink-0 overflow-hidden rounded-xl bg-surface-2 sm:w-56">
         {thumb ? (
@@ -76,7 +96,16 @@ export function ResultCard({ item, index }: { item: ResultItem; index: number })
 
       <div className="min-w-0 flex-1 space-y-3">
         <div className="space-y-1">
-          {titleEl}
+          <div className="flex items-start justify-between gap-3">
+            {titleEl}
+            {status !== "todo" && (
+              <span
+                className={`shrink-0 rounded-full border px-2 py-0.5 text-[11px] font-semibold ${STATUS_BADGE[status].cls}`}
+              >
+                {STATUS_BADGE[status].label}
+              </span>
+            )}
+          </div>
           <p className="text-xs font-medium text-ink-3">{item.channel}</p>
         </div>
 
@@ -117,6 +146,8 @@ export function ResultCard({ item, index }: { item: ResultItem; index: number })
             ))}
           </ul>
         )}
+
+        {controls && <div className="relative z-10">{controls}</div>}
       </div>
     </li>
   );

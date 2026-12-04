@@ -10,6 +10,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Path, Re
 import db
 import jobs
 import llm
+import study
 from auth import AuthUser, CurrentUser
 from config import get_settings
 from db import get_conn
@@ -106,7 +107,7 @@ def _insert_plan(
 def list_plans(conn: Conn, user: CurrentUser) -> list[PlanSummary]:
     base_select = (
         "SELECT p.id, p.title, p.level, p.language, p.budget_minutes, p.created_at,"
-        " (r.plan_id IS NOT NULL) AS has_result"
+        " (r.plan_id IS NOT NULL) AS has_result, r.items_json"
         " FROM plans p"
         " LEFT JOIN results r ON r.plan_id = p.id"
     )
@@ -117,8 +118,15 @@ def list_plans(conn: Conn, user: CurrentUser) -> list[PlanSummary]:
         ).fetchall()
     else:
         rows = conn.execute(f"{base_select} ORDER BY p.created_at DESC LIMIT 50").fetchall()
+    ukey = study.user_key(user)
+    ratio = study.load_calibration(conn, ukey).ratio
     out: list[PlanSummary] = []
     for r in rows:
+        summary = None
+        if r["items_json"] is not None:
+            items = study.load_items_json(r["items_json"])
+            progress = study.load_progress(conn, ukey, r["id"])
+            summary = study.summarize(items, progress, ratio)
         minutes = r["budget_minutes"]
         created_raw = r["created_at"]
         created_at = (
@@ -133,6 +141,7 @@ def list_plans(conn: Conn, user: CurrentUser) -> list[PlanSummary]:
                 budget_hours=None if minutes is None else minutes / 60,
                 created_at=created_at,
                 has_result=bool(r["has_result"]),
+                progress=summary,
             )
         )
     return out

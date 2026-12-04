@@ -4,6 +4,7 @@ Only the main session edits this file. Web types in `web/lib/api.ts` mirror the 
 """
 
 import unicodedata
+from datetime import date
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -23,6 +24,10 @@ TranscriptSource = Literal["manual", "auto", "none"]
 SegmentSource = Literal["chapter", "window", "metadata"]
 UncoveredReason = Literal["no candidates found", "below required depth", "over budget"]
 Depth = Literal[1, 2, 3]
+ProgressStatus = Literal["todo", "done", "skipped"]
+PaceMode = Literal["date", "hours"]
+ITEM_KEY_PATTERN = r"^[A-Za-z0-9_-]{1,64}_[0-9]{1,7}_[0-9]{1,7}$"
+MAX_NOTE_CHARS = 280
 
 REQUIRED_DEPTH: dict[Level, Depth] = {"beginner": 1, "interview": 2, "deep": 3}
 
@@ -88,6 +93,7 @@ class PlanSummary(_Strict):
     budget_hours: float | None
     created_at: str
     has_result: bool
+    progress: "ProgressSummary | None" = None
 
 
 class TopicIn(_Strict):
@@ -185,6 +191,55 @@ class Coverage(_Strict):
     total: int
 
 
+class ItemProgress(_Strict):
+    """Progress on one result item. `item_key` is `{video_id}_{start_s}_{end_s}`."""
+
+    item_key: str
+    status: ProgressStatus
+    minutes_spent: int | None = None
+    note: str | None = None
+    position_s: int | None = None  # resume point inside the range (partly watched)
+    done_at: str | None = None  # when done, or when minutes were last logged on a todo item
+
+
+class ProgressUpdate(_Strict):
+    """PUT /plans/{id}/progress/{item_key}.
+
+    Done without minutes = minutes already logged + the rest of the range's video length.
+    Todo with minutes adds them to the item (a finished part of a split range).
+    """
+
+    status: ProgressStatus
+    minutes_spent: int | None = Field(default=None, ge=1, le=1440)
+    note: str | None = Field(default=None, max_length=MAX_NOTE_CHARS)
+    position_s: int | None = Field(default=None, ge=0, le=86_400)
+
+    _single_line = field_validator("note")(_no_control_chars)
+
+
+class Calibration(_Strict):
+    """Per-user ratio of actual study minutes to video minutes."""
+
+    ratio: float
+    samples: int
+
+
+class ProgressSummary(_Strict):
+    items_total: int
+    items_done: int
+    items_skipped: int
+    planned_minutes: int  # video minutes of all items
+    remaining_minutes: int  # video minutes of todo items
+    realistic_remaining_minutes: int  # remaining x calibration ratio
+    realistic_total_minutes: int  # planned x calibration ratio
+
+
+class ProgressSaved(_Strict):
+    progress: ItemProgress
+    summary: ProgressSummary
+    calibration: Calibration
+
+
 class ResultOut(_Strict):
     """GET /plans/{id}/result"""
 
@@ -192,6 +247,95 @@ class ResultOut(_Strict):
     uncovered: list[UncoveredTopic]
     total_minutes: int
     coverage: Coverage
+    progress: list[ItemProgress] = []
+    summary: ProgressSummary | None = None
+    calibration: Calibration | None = None
+
+
+class SchedulePace(_Strict):
+    """PUT /plans/{id}/schedule. Days of week: 0 = Monday ... 6 = Sunday."""
+
+    mode: PaceMode
+    target_date: date | None = None
+    hours_per_week: float | None = Field(default=None, gt=0, le=80)
+    study_days: list[Annotated[int, Field(ge=0, le=6)]] = Field(
+        default_factory=lambda: [0, 1, 2, 3, 4], min_length=1, max_length=7
+    )
+    session_minutes: int = Field(default=45, ge=20, le=240)
+
+    @model_validator(mode="after")
+    def _check_mode(self) -> "SchedulePace":
+        self.study_days = sorted(set(self.study_days))
+        if self.mode == "date":
+            if self.target_date is None:
+                raise ValueError("target_date is required when pacing by date")
+            self.hours_per_week = None
+        else:
+            if self.hours_per_week is None:
+                raise ValueError("hours_per_week is required when pacing by hours")
+            if self.hours_per_week * 60 / len(self.study_days) < 20:
+                raise ValueError("hours per week must allow at least 20 minutes per study day")
+            self.target_date = None
+        return self
+
+
+class SchedulePart(_Strict):
+    item_key: str
+    item_index: int  # 0-based position in the result
+    range_start_s: int  # the whole item's range, for resume positions
+    range_end_s: int
+    title: str
+    channel: str
+    url: str  # opens the video at this part's start
+    start_s: int
+    end_s: int
+    minutes: int  # realistic minutes
+    part: int
+    parts: int
+    overdue: bool
+
+
+class ScheduleDay(_Strict):
+    date: str
+    minutes: int
+    parts: list[SchedulePart]
+
+
+class ScheduleOut(_Strict):
+    """GET/PUT /plans/{id}/schedule. Recomputed from current progress on every read."""
+
+    pace: SchedulePace | None
+    today: str
+    days: list[ScheduleDay]
+    daily_minutes: int
+    weekly_minutes: int
+    finish_date: str | None
+    feasible: bool
+    warning: str | None
+    overdue_count: int
+
+
+class TodayEntry(_Strict):
+    plan_id: str
+    plan_title: str
+    part: SchedulePart
+
+
+class WeekStat(_Strict):
+    week_start: str
+    target_minutes: int
+    done_minutes: int
+
+
+class TodayOut(_Strict):
+    """GET /today: today's sessions across all plans with a pace."""
+
+    date: str
+    entries: list[TodayEntry]
+    week: WeekStat
+
+
+PlanSummary.model_rebuild()
 
 
 class HealthOut(_Strict):

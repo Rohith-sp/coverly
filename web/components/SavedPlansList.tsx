@@ -1,6 +1,15 @@
 import Link from "next/link";
-import { ApiError, listPlans, type Language, type Level, type PlanSummary } from "@/lib/api";
+import {
+  ApiError,
+  listPlans,
+  type Language,
+  type Level,
+  type PlanSummary,
+  type ProgressSummary,
+} from "@/lib/api";
 import { ErrorBox } from "@/components/ErrorBox";
+import { Meter } from "@/components/Meter";
+import { fmtMinutes } from "@/lib/format";
 import { btn2Cls, cardCls, chipCls } from "@/components/ui";
 
 const LEVEL_LABELS: Record<Level, string> = {
@@ -24,6 +33,29 @@ function formatDate(raw: string): string {
     year: "numeric",
     timeZone: "UTC",
   }).format(date);
+}
+
+function PlanProgress({ summary }: { summary: ProgressSummary }) {
+  const handled = summary.items_done + summary.items_skipped;
+  const pct = Math.round((handled / summary.items_total) * 100);
+  return (
+    <div className="space-y-1.5">
+      <div className="flex items-baseline justify-between gap-2 text-xs">
+        <span className="font-semibold text-ink-2">{pct}% complete</span>
+        <span className="tabular-nums text-ink-3">
+          {handled} / {summary.items_total} items
+        </span>
+      </div>
+      <Meter value={handled} max={summary.items_total} label="Items done or skipped" tone="ok" />
+      <p className="text-xs text-ink-3">
+        {summary.remaining_minutes > 0
+          ? `${fmtMinutes(summary.remaining_minutes)} video left, about ${fmtMinutes(
+              summary.realistic_remaining_minutes,
+            )} realistic`
+          : `Planned ${fmtMinutes(summary.planned_minutes)}, realistic ${fmtMinutes(summary.realistic_total_minutes)}`}
+      </p>
+    </div>
+  );
 }
 
 export function SavedPlansLoading() {
@@ -140,6 +172,9 @@ export async function SavedPlansList({
                       )}
                     </div>
                   </div>
+                  {plan.progress && plan.progress.items_total > 0 && (
+                    <PlanProgress summary={plan.progress} />
+                  )}
                   <div className="flex items-center justify-between gap-2 text-xs">
                     <span className="text-ink-3">{created || "Saved plan"}</span>
                     <span className="font-semibold text-accent">

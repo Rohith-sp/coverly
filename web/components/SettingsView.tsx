@@ -13,7 +13,14 @@ import {
   useTheme,
   type Theme,
 } from "@/lib/prefs";
-import type { Language, Level } from "@/lib/api";
+import {
+  ApiError,
+  getCalibration,
+  resetCalibration,
+  type Calibration,
+  type Language,
+  type Level,
+} from "@/lib/api";
 
 const THEMES: ReadonlyArray<{ value: Theme; label: string }> = [
   { value: "system", label: "System" },
@@ -81,6 +88,87 @@ function Section({ title, hint, children }: { title: string; hint?: string; chil
       </div>
       {children}
     </section>
+  );
+}
+
+function CalibrationSection() {
+  const [cal, setCal] = useState<Calibration | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [confirming, setConfirming] = useState(false);
+
+  useEffect(() => {
+    const ctrl = new AbortController();
+    getCalibration(ctrl.signal)
+      .then(setCal)
+      .catch((err: unknown) => {
+        if (!ctrl.signal.aborted) {
+          setError(err instanceof ApiError ? err.message : "Could not load your pace.");
+        }
+      });
+    return () => ctrl.abort();
+  }, []);
+
+  async function reset() {
+    setBusy(true);
+    setError(null);
+    try {
+      setCal(await resetCalibration());
+      setConfirming(false);
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : "Could not reset your pace.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Section
+      title="Study pace"
+      hint="Realistic time = video time × this ratio. It starts at 1.4 and adjusts each time you log minutes on a finished item."
+    >
+      {cal === null && !error ? (
+        <div role="status" className="skeleton h-10 w-48">
+          <span className="sr-only">Loading</span>
+        </div>
+      ) : cal ? (
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <p className="text-sm text-ink-2">
+            Current ratio{" "}
+            <span className="font-display text-2xl font-semibold tabular-nums text-ink">
+              ×{cal.ratio.toFixed(2)}
+            </span>{" "}
+            <span className="text-ink-3">
+              from {cal.samples} logged item{cal.samples === 1 ? "" : "s"}
+            </span>
+          </p>
+          {confirming ? (
+            <div className="flex gap-2">
+              <button type="button" disabled={busy} onClick={() => void reset()} className={btnCls}>
+                {busy ? "Resetting..." : "Reset to ×1.40"}
+              </button>
+              <button type="button" disabled={busy} onClick={() => setConfirming(false)} className={btn2Cls}>
+                Cancel
+              </button>
+            </div>
+          ) : (
+            <button
+              type="button"
+              onClick={() => setConfirming(true)}
+              disabled={cal.samples === 0 && cal.ratio === 1.4}
+              className={btn2Cls}
+            >
+              Reset
+            </button>
+          )}
+        </div>
+      ) : null}
+      {error && (
+        <p role="alert" className="text-sm text-bad">
+          {error}
+        </p>
+      )}
+    </Section>
   );
 }
 
@@ -190,6 +278,8 @@ export function SettingsView({
           {saved ? "Saved." : ""}
         </p>
       </Section>
+
+      {(signedIn || !authConfigured) && <CalibrationSection />}
 
       <Section title="Motion">
         <label className="flex cursor-pointer items-start gap-3">

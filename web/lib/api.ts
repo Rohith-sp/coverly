@@ -51,6 +51,7 @@ export interface PlanSummary {
   budget_hours: number | null;
   created_at: string;
   has_result: boolean;
+  progress?: ProgressSummary | null;
 }
 
 export interface TopicIn {
@@ -115,11 +116,115 @@ export interface Coverage {
   total: number;
 }
 
+export type ProgressStatus = "todo" | "done" | "skipped";
+export type PaceMode = "date" | "hours";
+
+export interface ItemProgress {
+  item_key: string;
+  status: ProgressStatus;
+  minutes_spent: number | null;
+  note: string | null;
+  position_s: number | null;
+  done_at: string | null;
+}
+
+export interface ProgressUpdate {
+  status: ProgressStatus;
+  minutes_spent?: number | null;
+  note?: string | null;
+  position_s?: number | null;
+}
+
+export interface Calibration {
+  ratio: number;
+  samples: number;
+}
+
+export interface ProgressSummary {
+  items_total: number;
+  items_done: number;
+  items_skipped: number;
+  planned_minutes: number;
+  remaining_minutes: number;
+  realistic_remaining_minutes: number;
+  realistic_total_minutes: number;
+}
+
+export interface ProgressSaved {
+  progress: ItemProgress;
+  summary: ProgressSummary;
+  calibration: Calibration;
+}
+
 export interface ResultOut {
   items: ResultItem[];
   uncovered: UncoveredTopic[];
   total_minutes: number;
   coverage: Coverage;
+  progress?: ItemProgress[];
+  summary?: ProgressSummary | null;
+  calibration?: Calibration | null;
+}
+
+export interface SchedulePace {
+  mode: PaceMode;
+  target_date?: string | null;
+  hours_per_week?: number | null;
+  /** 0 = Monday ... 6 = Sunday */
+  study_days: number[];
+  session_minutes: number;
+}
+
+export interface SchedulePart {
+  item_key: string;
+  item_index: number;
+  range_start_s: number;
+  range_end_s: number;
+  title: string;
+  channel: string;
+  url: string;
+  start_s: number;
+  end_s: number;
+  minutes: number;
+  part: number;
+  parts: number;
+  overdue: boolean;
+}
+
+export interface ScheduleDay {
+  date: string;
+  minutes: number;
+  parts: SchedulePart[];
+}
+
+export interface ScheduleOut {
+  pace: SchedulePace | null;
+  today: string;
+  days: ScheduleDay[];
+  daily_minutes: number;
+  weekly_minutes: number;
+  finish_date: string | null;
+  feasible: boolean;
+  warning: string | null;
+  overdue_count: number;
+}
+
+export interface TodayEntry {
+  plan_id: string;
+  plan_title: string;
+  part: SchedulePart;
+}
+
+export interface WeekStat {
+  week_start: string;
+  target_minutes: number;
+  done_minutes: number;
+}
+
+export interface TodayOut {
+  date: string;
+  entries: TodayEntry[];
+  week: WeekStat;
 }
 
 export interface HealthOut {
@@ -289,3 +394,50 @@ export const getJob = (id: string, signal?: AbortSignal) =>
 
 export const getResult = (id: string, signal?: AbortSignal) =>
   request<ResultOut>(`/plans/${encodeURIComponent(id)}/result`, { signal });
+
+/** Stable identity of a result item across re-runs (mirrors api/study.py `item_key`). */
+export const itemKey = (item: Pick<ResultItem, "video_id" | "start_s" | "end_s">) =>
+  `${item.video_id}_${item.start_s}_${item.end_s}`;
+
+/** The browser's local date and UTC offset, so the server schedules in the user's day. */
+export function localDayQuery(now: Date = new Date()): string {
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, "0");
+  const d = String(now.getDate()).padStart(2, "0");
+  return `today=${y}-${m}-${d}&tz_offset=${-now.getTimezoneOffset()}`;
+}
+
+export const putProgress = (
+  planId: string,
+  key: string,
+  body: ProgressUpdate,
+  signal?: AbortSignal,
+) =>
+  request<ProgressSaved>(
+    `/plans/${encodeURIComponent(planId)}/progress/${encodeURIComponent(key)}`,
+    { method: "PUT", body: JSON.stringify(body), signal },
+  );
+
+export const getCalibration = (signal?: AbortSignal) =>
+  request<Calibration>("/me/calibration", { signal });
+
+export const resetCalibration = (signal?: AbortSignal) =>
+  request<Calibration>("/me/calibration", { method: "DELETE", signal });
+
+export const getSchedule = (planId: string, signal?: AbortSignal) =>
+  request<ScheduleOut>(`/plans/${encodeURIComponent(planId)}/schedule?${localDayQuery()}`, {
+    signal,
+  });
+
+export const putSchedule = (planId: string, body: SchedulePace, signal?: AbortSignal) =>
+  request<ScheduleOut>(`/plans/${encodeURIComponent(planId)}/schedule?${localDayQuery()}`, {
+    method: "PUT",
+    body: JSON.stringify(body),
+    signal,
+  });
+
+export const deleteSchedule = (planId: string, signal?: AbortSignal) =>
+  request<Ok>(`/plans/${encodeURIComponent(planId)}/schedule`, { method: "DELETE", signal });
+
+export const getToday = (signal?: AbortSignal) =>
+  request<TodayOut>(`/today?${localDayQuery()}`, { signal });

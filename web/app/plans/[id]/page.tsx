@@ -10,10 +10,11 @@ import {
 } from "@/lib/api";
 import { ErrorBox } from "@/components/ErrorBox";
 import { ResultActions } from "@/components/ResultActions";
-import { ResultCard } from "@/components/ResultCard";
+import { StudyResult } from "@/components/StudyResult";
 import { StepIndicator } from "@/components/StepIndicator";
 import { btn2Cls, btnCls, cardCls, eyebrowCls, h1Cls } from "@/components/ui";
 import { buildMarkdown, fmtMinutes, startLink } from "@/lib/format";
+import { DEFAULT_RATIO } from "@/lib/study";
 
 export const metadata: Metadata = { title: "Your watch plan" };
 export const dynamic = "force-dynamic";
@@ -230,13 +231,12 @@ export default async function ResultPage({ params }: PageProps<"/plans/[id]">) {
           </div>
         </section>
       ) : (
-        <section aria-label="Watch plan">
-          <ol className="space-y-3.5">
-            {items.map((item, idx) => (
-              <ResultCard key={`${item.video_id}-${item.start_s}-${idx}`} item={item} index={idx} />
-            ))}
-          </ol>
-        </section>
+        <StudyResult
+          planId={id}
+          items={items}
+          initialProgress={result.progress ?? []}
+          initialRatio={result.calibration?.ratio ?? DEFAULT_RATIO}
+        />
       )}
 
       {groups.length > 0 && (
