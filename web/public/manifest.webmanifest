@@ -1,0 +1,11 @@
+{
+  "name": "Coverly",
+  "short_name": "Coverly",
+  "description": "The shortest YouTube watch plan for any syllabus.",
+  "start_url": "/today",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#f7f5f0",
+  "theme_color": "#f7f5f0",
+  "icons": [{ "src": "/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }]
+}

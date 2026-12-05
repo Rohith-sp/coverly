@@ -19,8 +19,9 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 import db
+import reminders
 from config import get_settings
-from routes import health, jobs, plans, results, study
+from routes import health, integrations, jobs, plans, results, study
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -109,6 +110,7 @@ class SecurityHeadersMiddleware:
             or path.startswith("/plans/")
             or path == "/jobs"
             or path.startswith("/jobs/")
+            or path.startswith(("/me/", "/integrations/", "/push/", "/today"))
         )
 
         async def send_with_headers(message: Message) -> None:
@@ -250,6 +252,10 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
         timeout=httpx.Timeout(20.0, connect=5.0),
         limits=httpx.Limits(max_connections=40, max_keepalive_connections=20),
     )
+    if get_settings().background_loop:
+        loop_task = asyncio.create_task(reminders.loop(application.state.http))
+        tasks.add(loop_task)
+        loop_task.add_done_callback(tasks.discard)
     try:
         yield
     finally:
@@ -294,7 +300,7 @@ app.add_middleware(SecurityHeadersMiddleware)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=_settings.cors_origins,
-    allow_methods=["GET", "POST", "PUT"],
+    allow_methods=["GET", "POST", "PUT", "DELETE"],
     allow_headers=["Content-Type", "Authorization"],
 )
 _allowed_hosts = [h.strip() for h in _settings.allowed_hosts.split(",") if h.strip()]
@@ -306,3 +312,4 @@ app.include_router(plans.router)
 app.include_router(jobs.router)
 app.include_router(results.router)
 app.include_router(study.router)
+app.include_router(integrations.router)

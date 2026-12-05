@@ -12,6 +12,7 @@ import { PRE_PAINT_SCRIPT } from "@/lib/prefs";
 import "./globals.css";
 
 export const metadata: Metadata = {
+  manifest: "/manifest.webmanifest",
   title: {
     default: "Coverly: the shortest YouTube watch plan for any syllabus",
     template: "%s | Coverly",

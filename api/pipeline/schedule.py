@@ -15,8 +15,9 @@ Rules:
 
 import math
 from collections import deque
+from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import date, timedelta
+from datetime import date, datetime, time, timedelta, tzinfo
 from typing import Literal
 
 MIN_PART_MINUTES = 10
@@ -216,3 +217,139 @@ def build_schedule(
         f"{end.isoformat() if end else 'unknown'}."
     )
     return Schedule(_to_days(packed), MAX_DAILY_MINUTES, end, False, warning)
+
+
+# --- Clock placement: study window + busy intervals (calendar free/busy) ---------------------
+
+DEFAULT_WINDOW_START = 18 * 60  # 18:00 local
+DEFAULT_WINDOW_END = 22 * 60  # 22:00 local
+MAX_CARRY_DAYS = 14
+
+Interval = tuple[datetime, datetime]
+
+
+@dataclass(frozen=True)
+class StudyWindow:
+    """Preferred local study window in minutes after midnight. `end <= start` crosses midnight."""
+
+    start_minute: int = DEFAULT_WINDOW_START
+    end_minute: int = DEFAULT_WINDOW_END
+
+    @property
+    def length(self) -> int:
+        span = self.end_minute - self.start_minute
+        return span if span > 0 else span + 24 * 60
+
+
+@dataclass(frozen=True)
+class Slot:
+    key: str
+    day: date  # local day the part was placed on
+    start: datetime  # aware
+    end: datetime
+
+
+def window_bounds(day: date, window: StudyWindow, tz: tzinfo) -> Interval:
+    """Aware start/end of `window` on local `day` (wall-clock arithmetic in `tz`)."""
+    midnight = datetime.combine(day, time(0), tzinfo=tz)
+    start = midnight + timedelta(minutes=window.start_minute)
+    return start, start + timedelta(minutes=window.length)
+
+
+def merge_intervals(busy: Sequence[Interval]) -> list[Interval]:
+    """Sort and merge overlapping or touching busy intervals; drop empty ones."""
+    out: list[Interval] = []
+    for start, end in sorted((s, e) for s, e in busy if e > s):
+        if out and start <= out[-1][1]:
+            out[-1] = (out[-1][0], max(out[-1][1], end))
+        else:
+            out.append((start, end))
+    return out
+
+
+def first_fit(
+    earliest: datetime, latest: datetime, duration: timedelta, busy: Sequence[Interval]
+) -> datetime | None:
+    """Earliest start in [earliest, latest] whose `duration` overlaps no merged busy interval."""
+    t = earliest
+    for b_start, b_end in busy:
+        if b_end <= t:
+            continue
+        if t > latest:
+            return None
+        if b_start >= t + duration:
+            return t
+        t = max(t, b_end)
+    return t if t <= latest else None
+
+
+def _next_day(day: date, study_days: frozenset[int]) -> date:
+    for i in range(1, 8):
+        nxt = day + timedelta(days=i)
+        if not study_days or nxt.weekday() in study_days:
+            return nxt
+    return day + timedelta(days=1)
+
+
+def place_sessions(
+    days: Sequence[Day],
+    window: StudyWindow,
+    tz: tzinfo,
+    busy: Sequence[Interval] = (),
+    study_days: frozenset[int] = frozenset(),
+    not_before: datetime | None = None,
+    max_carry_days: int = MAX_CARRY_DAYS,
+) -> tuple[list[Slot], list[str]]:
+    """Give every scheduled part a clock time inside the study window, skipping busy intervals.
+
+    Parts keep their order and are never split. A part that does not fit in what is left of
+    its day's free window moves, with every part after it, to the start of the next study day
+    (before that day's own parts). A part longer than the whole window may start anywhere in
+    the window and run past its end. Parts still unplaced `max_carry_days` after the last
+    scheduled day are returned as unplaced keys. Nothing starts before `not_before`.
+    """
+    merged = merge_intervals(busy)
+    by_day: dict[date, list[Part]] = {}
+    for d in days:
+        by_day.setdefault(d.day, []).extend(d.parts)
+    if not by_day:
+        return [], []
+    dates = sorted(by_day)
+    limit = dates[-1] + timedelta(days=max_carry_days)
+    slots: list[Slot] = []
+    carry: list[Part] = []
+    day: date | None = dates[0]
+    while day is not None:
+        if day > limit:
+            break
+        todo = carry + by_day.get(day, [])
+        carry = []
+        w_start, w_end = window_bounds(day, window, tz)
+        cursor = w_start if not_before is None else max(w_start, not_before)
+        for i, part in enumerate(todo):
+            dur = timedelta(minutes=part.minutes)
+            if part.minutes <= window.length:
+                latest = w_end - dur
+            else:
+                latest = w_end - timedelta(minutes=1)
+            start = first_fit(cursor, latest, dur, merged)
+            if start is None:
+                carry = todo[i:]
+                break
+            slots.append(Slot(key=part.key, day=day, start=start, end=start + dur))
+            cursor = start + dur
+        later = [d for d in dates if d > day]
+        candidates = later[:1]
+        if carry:
+            candidates.append(_next_day(day, study_days))
+        day = min(candidates) if candidates else None
+    return slots, [p.key for p in carry]
+
+
+def in_quiet_hours(minute_of_day: int, quiet_start: int, quiet_end: int) -> bool:
+    """True when `minute_of_day` falls in the quiet window (`start == end` disables it)."""
+    if quiet_start == quiet_end:
+        return False
+    if quiet_start < quiet_end:
+        return quiet_start <= minute_of_day < quiet_end
+    return minute_of_day >= quiet_start or minute_of_day < quiet_end

@@ -15,7 +15,8 @@ export type JobStatus =
   | "done"
   | "failed";
 export type Depth = 1 | 2 | 3;
-export type UncoveredReason = "no candidates found" | "below required depth" | "over budget";
+export type UncoveredReason =
+  "no candidates found" | "below required depth" | "over budget";
 
 export interface PlanCreate {
   text: string;
@@ -227,6 +228,58 @@ export interface TodayOut {
   week: WeekStat;
 }
 
+export type SyncStatus = "pending" | "ok" | "failed";
+export type PushAction = "done" | "snooze" | "skip";
+
+export interface UserPrefs {
+  timezone: string;
+  window_start: number;
+  window_end: number;
+  quiet_start: number;
+  quiet_end: number;
+  max_push_per_day: number;
+}
+
+export interface GoogleStatus {
+  configured: boolean;
+  connected: boolean;
+  sync_status: SyncStatus | null;
+  sync_error: string | null;
+  last_sync_at: string | null;
+}
+
+export interface PushStatus {
+  configured: boolean;
+  public_key: string | null;
+  subscriptions: number;
+}
+
+export interface SessionOut {
+  session_key: string;
+  plan_id: string;
+  plan_title: string;
+  title: string;
+  url: string;
+  start_at: string;
+  end_at: string;
+}
+
+export interface IntegrationsOut {
+  google: GoogleStatus;
+  push: PushStatus;
+  prefs: UserPrefs;
+  upcoming: SessionOut[];
+}
+
+export interface ConnectOut {
+  url: string;
+}
+
+export interface PushSubscriptionIn {
+  endpoint: string;
+  keys: { p256dh: string; auth: string };
+}
+
 export interface HealthOut {
   ok: boolean;
   quota_used_today: number;
@@ -247,7 +300,9 @@ const CREATE_PLAN_TIMEOUT_MS = 60_000;
 function getBaseUrl(): string {
   const raw =
     typeof window === "undefined"
-      ? (process.env.API_INTERNAL_URL ?? process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000")
+      ? (process.env.API_INTERNAL_URL ??
+        process.env.NEXT_PUBLIC_API_URL ??
+        "http://localhost:8000")
       : (process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000");
   return raw.replace(/\/+$/, "");
 }
@@ -260,7 +315,10 @@ function mergeSignals(
     return { signal: timeoutSignal, cleanup: () => {} };
   }
   if ("any" in AbortSignal && typeof AbortSignal.any === "function") {
-    return { signal: AbortSignal.any([callerSignal, timeoutSignal]), cleanup: () => {} };
+    return {
+      signal: AbortSignal.any([callerSignal, timeoutSignal]),
+      cleanup: () => {},
+    };
   }
   const controller = new AbortController();
   const forward = (src: AbortSignal) => {
@@ -339,8 +397,14 @@ async function request<T>(
     if (init?.signal?.aborted) {
       throw new ApiError(0, "Request cancelled.");
     }
-    if (timeoutSignal.aborted || (err instanceof Error && err.name === "TimeoutError")) {
-      throw new ApiError(504, "The server took too long to respond. Please try again.");
+    if (
+      timeoutSignal.aborted ||
+      (err instanceof Error && err.name === "TimeoutError")
+    ) {
+      throw new ApiError(
+        504,
+        "The server took too long to respond. Please try again.",
+      );
     }
     throw new ApiError(0, "Cannot reach the server. Is the API running?");
   } finally {
@@ -355,17 +419,24 @@ async function request<T>(
     } catch {
       detail = undefined;
     }
-    throw new ApiError(res.status, detailToMessage(detail, `Request failed (${res.status})`));
+    throw new ApiError(
+      res.status,
+      detailToMessage(detail, `Request failed (${res.status})`),
+    );
   }
 
   try {
     return (await res.json()) as T;
   } catch {
-    throw new ApiError(res.status, "Server returned an unexpected non-JSON response.");
+    throw new ApiError(
+      res.status,
+      "Server returned an unexpected non-JSON response.",
+    );
   }
 }
 
-export const getHealth = (signal?: AbortSignal) => request<HealthOut>("/health", { signal });
+export const getHealth = (signal?: AbortSignal) =>
+  request<HealthOut>("/health", { signal });
 
 export const createPlan = (body: PlanCreate, signal?: AbortSignal) =>
   request<PlanOut>(
@@ -374,12 +445,17 @@ export const createPlan = (body: PlanCreate, signal?: AbortSignal) =>
     CREATE_PLAN_TIMEOUT_MS,
   );
 
-export const listPlans = (signal?: AbortSignal) => request<PlanSummary[]>("/plans", { signal });
+export const listPlans = (signal?: AbortSignal) =>
+  request<PlanSummary[]>("/plans", { signal });
 
 export const getPlan = (id: string, signal?: AbortSignal) =>
   request<PlanOut>(`/plans/${encodeURIComponent(id)}`, { signal });
 
-export const updateTopics = (id: string, body: TopicsUpdate, signal?: AbortSignal) =>
+export const updateTopics = (
+  id: string,
+  body: TopicsUpdate,
+  signal?: AbortSignal,
+) =>
   request<Ok>(`/plans/${encodeURIComponent(id)}/topics`, {
     method: "PUT",
     body: JSON.stringify(body),
@@ -387,7 +463,10 @@ export const updateTopics = (id: string, body: TopicsUpdate, signal?: AbortSigna
   });
 
 export const runPlan = (id: string, signal?: AbortSignal) =>
-  request<RunOut>(`/plans/${encodeURIComponent(id)}/run`, { method: "POST", signal });
+  request<RunOut>(`/plans/${encodeURIComponent(id)}/run`, {
+    method: "POST",
+    signal,
+  });
 
 export const getJob = (id: string, signal?: AbortSignal) =>
   request<JobOut>(`/jobs/${encodeURIComponent(id)}`, { signal });
@@ -396,8 +475,9 @@ export const getResult = (id: string, signal?: AbortSignal) =>
   request<ResultOut>(`/plans/${encodeURIComponent(id)}/result`, { signal });
 
 /** Stable identity of a result item across re-runs (mirrors api/study.py `item_key`). */
-export const itemKey = (item: Pick<ResultItem, "video_id" | "start_s" | "end_s">) =>
-  `${item.video_id}_${item.start_s}_${item.end_s}`;
+export const itemKey = (
+  item: Pick<ResultItem, "video_id" | "start_s" | "end_s">,
+) => `${item.video_id}_${item.start_s}_${item.end_s}`;
 
 /** The browser's local date and UTC offset, so the server schedules in the user's day. */
 export function localDayQuery(now: Date = new Date()): string {
@@ -425,19 +505,78 @@ export const resetCalibration = (signal?: AbortSignal) =>
   request<Calibration>("/me/calibration", { method: "DELETE", signal });
 
 export const getSchedule = (planId: string, signal?: AbortSignal) =>
-  request<ScheduleOut>(`/plans/${encodeURIComponent(planId)}/schedule?${localDayQuery()}`, {
+  request<ScheduleOut>(
+    `/plans/${encodeURIComponent(planId)}/schedule?${localDayQuery()}`,
+    {
+      signal,
+    },
+  );
+
+export const putSchedule = (
+  planId: string,
+  body: SchedulePace,
+  signal?: AbortSignal,
+) =>
+  request<ScheduleOut>(
+    `/plans/${encodeURIComponent(planId)}/schedule?${localDayQuery()}`,
+    {
+      method: "PUT",
+      body: JSON.stringify(body),
+      signal,
+    },
+  );
+
+export const deleteSchedule = (planId: string, signal?: AbortSignal) =>
+  request<Ok>(`/plans/${encodeURIComponent(planId)}/schedule`, {
+    method: "DELETE",
     signal,
   });
 
-export const putSchedule = (planId: string, body: SchedulePace, signal?: AbortSignal) =>
-  request<ScheduleOut>(`/plans/${encodeURIComponent(planId)}/schedule?${localDayQuery()}`, {
+export const getToday = (signal?: AbortSignal) =>
+  request<TodayOut>(`/today?${localDayQuery()}`, { signal });
+
+export const getIntegrations = (signal?: AbortSignal) =>
+  request<IntegrationsOut>("/me/integrations", { signal });
+
+export const putPrefs = (body: UserPrefs, signal?: AbortSignal) =>
+  request<UserPrefs>("/me/prefs", {
     method: "PUT",
     body: JSON.stringify(body),
     signal,
   });
 
-export const deleteSchedule = (planId: string, signal?: AbortSignal) =>
-  request<Ok>(`/plans/${encodeURIComponent(planId)}/schedule`, { method: "DELETE", signal });
+export const connectGoogle = (signal?: AbortSignal) =>
+  request<ConnectOut>("/integrations/google/connect", {
+    method: "POST",
+    signal,
+  });
 
-export const getToday = (signal?: AbortSignal) =>
-  request<TodayOut>(`/today?${localDayQuery()}`, { signal });
+export const retryGoogleSync = (signal?: AbortSignal) =>
+  request<Ok>("/integrations/google/sync", { method: "POST", signal });
+
+export const disconnectGoogle = (deleteEvents: boolean, signal?: AbortSignal) =>
+  request<Ok>("/integrations/google/disconnect", {
+    method: "POST",
+    body: JSON.stringify({ delete_events: deleteEvents }),
+    signal,
+  });
+
+export const subscribePush = (body: PushSubscriptionIn, signal?: AbortSignal) =>
+  request<Ok>("/push/subscriptions", {
+    method: "POST",
+    body: JSON.stringify(body),
+    signal,
+  });
+
+export const unsubscribePush = (endpoint: string, signal?: AbortSignal) =>
+  request<Ok>("/push/unsubscribe", {
+    method: "POST",
+    body: JSON.stringify({ endpoint }),
+    signal,
+  });
+
+export const testPush = (signal?: AbortSignal) =>
+  request<Ok>("/push/test", { method: "POST", signal });
+
+/** Base URL of the API, as the service worker needs it for notification actions. */
+export const apiBaseUrl = (): string => getBaseUrl();

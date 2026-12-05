@@ -464,3 +464,104 @@ class PlannedRange(_Strict):
 class CoverResult(_Strict):
     ranges: list[PlannedRange]  # pruned, merged, in syllabus order
     uncovered: list[UncoveredTopic]
+
+
+# --------------------------------------------------------------- API: integrations
+
+_TZ_PATTERN = r"^[A-Za-z][A-Za-z0-9_+\-]*(/[A-Za-z0-9_+\-]+){0,2}$"
+MinuteOfDay = Annotated[int, Field(ge=0, le=1439)]
+SyncStatus = Literal["pending", "ok", "failed"]
+PushAction = Literal["done", "snooze", "skip"]
+
+
+class UserPrefs(_Strict):
+    """Reminder and calendar preferences (minutes after local midnight)."""
+
+    timezone: str = Field(default="UTC", min_length=1, max_length=64, pattern=_TZ_PATTERN)
+    window_start: MinuteOfDay = 18 * 60
+    window_end: MinuteOfDay = 22 * 60
+    quiet_start: MinuteOfDay = 23 * 60
+    quiet_end: MinuteOfDay = 8 * 60
+    max_push_per_day: int = Field(default=3, ge=0, le=20)
+
+    @field_validator("timezone")
+    @classmethod
+    def _known_zone(cls, v: str) -> str:
+        from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+        try:
+            ZoneInfo(v)
+        except (ZoneInfoNotFoundError, ValueError) as exc:
+            raise ValueError("unknown time zone") from exc
+        return v
+
+    @model_validator(mode="after")
+    def _window_not_empty(self) -> "UserPrefs":
+        if self.window_start == self.window_end:
+            raise ValueError("the study window needs a start different from its end")
+        return self
+
+
+class GoogleStatus(_Strict):
+    configured: bool
+    connected: bool
+    sync_status: SyncStatus | None = None
+    sync_error: str | None = None
+    last_sync_at: str | None = None
+
+
+class PushStatus(_Strict):
+    configured: bool
+    public_key: str | None = None
+    subscriptions: int = 0
+
+
+class SessionOut(_Strict):
+    session_key: str
+    plan_id: str
+    plan_title: str
+    title: str
+    url: str
+    start_at: str
+    end_at: str
+
+
+class IntegrationsOut(_Strict):
+    """GET /me/integrations"""
+
+    google: GoogleStatus
+    push: PushStatus
+    prefs: UserPrefs
+    upcoming: list[SessionOut]
+
+
+class ConnectOut(_Strict):
+    url: str
+
+
+class DisconnectIn(_Strict):
+    delete_events: bool = False
+
+
+class PushKeys(_Strict):
+    p256dh: str = Field(min_length=1, max_length=256, pattern=r"^[A-Za-z0-9_\-=]+$")
+    auth: str = Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_\-=]+$")
+
+
+class PushSubscriptionIn(_Strict):
+    endpoint: str = Field(min_length=12, max_length=2048, pattern=r"^https://[^\s]+$")
+    keys: PushKeys
+
+
+class PushUnsubscribeIn(_Strict):
+    endpoint: str = Field(min_length=12, max_length=2048, pattern=r"^https://[^\s]+$")
+
+
+class PushActionIn(_Strict):
+    token: str = Field(min_length=10, max_length=2048)
+    action: PushAction
+
+
+class PushActionOut(_Strict):
+    ok: bool = True
+    action: PushAction

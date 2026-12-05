@@ -5,7 +5,7 @@ import { h1Cls } from "@/components/ui";
 
 export const metadata: Metadata = {
   title: "Settings",
-  description: "Appearance, plan defaults, motion and account settings.",
+  description: "Appearance, plan defaults, calendar sync, reminders and account settings.",
 };
 
 export default async function SettingsPage() {

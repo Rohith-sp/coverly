@@ -40,6 +40,14 @@ class Settings(BaseSettings):
     supabase_url: str = ""
     supabase_jwt_secret: str = ""
     require_verified_email: bool = True
+    google_client_id: str = ""
+    google_client_secret: str = ""
+    google_redirect_uri: str = ""
+    token_encryption_key: str = ""
+    vapid_public_key: str = ""
+    vapid_private_key: str = ""
+    vapid_subject: str = ""
+    background_loop: bool = True
 
     @field_validator("supabase_url")
     @classmethod
@@ -53,6 +61,32 @@ class Settings(BaseSettings):
     def auth_enabled(self) -> bool:
         """True when Supabase Auth JWT verification is configured."""
         return bool(self.supabase_url.strip() or self.supabase_jwt_secret.strip())
+
+    @property
+    def google_configured(self) -> bool:
+        """True when the Google OAuth client and the token encryption key are all set."""
+        return all(
+            v.strip()
+            for v in (
+                self.google_client_id,
+                self.google_client_secret,
+                self.google_redirect_uri,
+                self.token_encryption_key,
+            )
+        )
+
+    @property
+    def push_configured(self) -> bool:
+        """True when VAPID keys and subject are set (Web Push reminders)."""
+        return all(
+            v.strip() for v in (self.vapid_public_key, self.vapid_private_key, self.vapid_subject)
+        )
+
+    @property
+    def web_origin(self) -> str:
+        """First CORS origin: where the browser is sent back after the Google OAuth callback."""
+        origins = self.cors_origins
+        return origins[0] if origins else "http://localhost:3000"
 
     @property
     def cors_origins(self) -> list[str]:

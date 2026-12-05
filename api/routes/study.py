@@ -3,10 +3,11 @@
 from datetime import UTC, date, datetime, timedelta
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Path, Query
+from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request
 
 import db
 import study
+import sync
 from auth import AuthUser, CurrentUser
 from db import get_conn
 from schemas import (
@@ -65,6 +66,7 @@ def put_progress(
     plan_id: PlanIdPath,
     item_key: ItemKeyPath,
     body: ProgressUpdate,
+    request: Request,
     conn: Conn,
     user: CurrentUser,
 ) -> ProgressSaved:
@@ -76,6 +78,7 @@ def put_progress(
     ukey = study.user_key(user)
     saved, cal = study.save_progress(conn, ukey, plan_id, item, body, datetime.now(UTC))
     progress = study.load_progress(conn, ukey, plan_id)
+    sync.request_sync(request.app, ukey)
     return ProgressSaved(
         progress=saved,
         summary=study.summarize(items, progress, cal.ratio),
@@ -121,6 +124,7 @@ def get_schedule(
 def put_schedule(
     plan_id: PlanIdPath,
     body: SchedulePace,
+    request: Request,
     conn: Conn,
     user: CurrentUser,
     today: TodayQuery = None,
@@ -131,17 +135,19 @@ def put_schedule(
     day = _today(today)
     ukey = study.user_key(user)
     study.save_pace(conn, ukey, plan_id, body, day)
+    sync.request_sync(request.app, ukey)
     return _schedule(conn, plan_id, ukey, day, tz_offset)
 
 
 @router.delete("/plans/{plan_id}/schedule")
-def delete_schedule(plan_id: PlanIdPath, conn: Conn, user: CurrentUser) -> Ok:
+def delete_schedule(plan_id: PlanIdPath, request: Request, conn: Conn, user: CurrentUser) -> Ok:
     _owned_plan(conn, plan_id, user)
     conn.execute(
         "DELETE FROM plan_schedules WHERE user_key=? AND plan_id=?",
         (study.user_key(user), plan_id),
     )
     conn.commit()
+    sync.request_sync(request.app, study.user_key(user))
     return Ok()
 
 

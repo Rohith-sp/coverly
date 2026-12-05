@@ -145,6 +145,80 @@ CREATE TABLE IF NOT EXISTS plan_schedules (
     updated_at {ts} NOT NULL DEFAULT CURRENT_TIMESTAMP,
     PRIMARY KEY (user_key, plan_id)
 );
+
+CREATE TABLE IF NOT EXISTS user_prefs (
+    user_key TEXT PRIMARY KEY,
+    timezone TEXT NOT NULL DEFAULT 'UTC',
+    window_start INTEGER NOT NULL DEFAULT 1080,
+    window_end INTEGER NOT NULL DEFAULT 1320,
+    quiet_start INTEGER NOT NULL DEFAULT 1380,
+    quiet_end INTEGER NOT NULL DEFAULT 480,
+    max_push_per_day INTEGER NOT NULL DEFAULT 3,
+    sessions_day TEXT,
+    sync_due_at {ts},
+    updated_at {ts} NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_user_prefs_sync_due ON user_prefs(sync_due_at);
+
+CREATE TABLE IF NOT EXISTS oauth_states (
+    state TEXT PRIMARY KEY,
+    user_key TEXT NOT NULL,
+    code_verifier TEXT NOT NULL,
+    expires_at {ts} NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS google_accounts (
+    user_key TEXT PRIMARY KEY,
+    refresh_token_enc TEXT NOT NULL,
+    calendar_id TEXT,
+    scope TEXT NOT NULL DEFAULT '',
+    sync_status TEXT NOT NULL DEFAULT 'pending',
+    sync_error TEXT,
+    last_sync_at {ts},
+    connected_at {ts} NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS study_sessions (
+    user_key TEXT NOT NULL,
+    session_key TEXT NOT NULL,
+    plan_id TEXT NOT NULL,
+    item_key TEXT NOT NULL,
+    plan_title TEXT NOT NULL,
+    title TEXT NOT NULL,
+    url TEXT NOT NULL,
+    topics TEXT NOT NULL,
+    part INTEGER NOT NULL,
+    parts INTEGER NOT NULL,
+    start_at {ts} NOT NULL,
+    end_at {ts} NOT NULL,
+    remind_at {ts} NOT NULL,
+    active INTEGER NOT NULL DEFAULT 1,
+    google_event_id TEXT,
+    event_hash TEXT,
+    updated_at {ts} NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (user_key, session_key)
+);
+CREATE INDEX IF NOT EXISTS idx_study_sessions_remind ON study_sessions(remind_at);
+
+CREATE TABLE IF NOT EXISTS push_subscriptions (
+    endpoint TEXT PRIMARY KEY,
+    user_key TEXT NOT NULL,
+    p256dh TEXT NOT NULL,
+    auth TEXT NOT NULL,
+    created_at {ts} NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_push_subscriptions_user ON push_subscriptions(user_key);
+
+CREATE TABLE IF NOT EXISTS push_log (
+    user_key TEXT NOT NULL,
+    session_key TEXT NOT NULL,
+    remind_at TEXT NOT NULL,
+    local_day TEXT NOT NULL,
+    status TEXT NOT NULL,
+    sent_at {ts} NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (user_key, session_key, remind_at)
+);
+CREATE INDEX IF NOT EXISTS idx_push_log_day ON push_log(user_key, local_day);
 """
 
 _PLANS_USER_INDEX = "CREATE INDEX IF NOT EXISTS idx_plans_user ON plans(user_id);"
@@ -163,6 +237,9 @@ _pool_dsn: str | None = None
 
 class Cursor(Protocol):
     """Minimal cursor surface shared by `sqlite3.Cursor` and `psycopg.Cursor`."""
+
+    @property
+    def rowcount(self) -> int: ...
 
     def fetchone(self) -> Row | None: ...
     def fetchall(self) -> list[Row]: ...

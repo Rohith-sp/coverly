@@ -19,7 +19,7 @@ plugins = ["pydantic.mypy"]
 exclude = ["^\\.venv/"]
 
 [[tool.mypy.overrides]]
-module = ["youtube_transcript_api.*"]
+module = ["youtube_transcript_api.*", "pywebpush.*"]
 ignore_missing_imports = true
 
 [tool.pytest.ini_options]

@@ -5,6 +5,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { createSupabaseBrowserClient } from "@/lib/supabase/client";
 import { ThemeIcon } from "@/components/ThemeToggle";
+import { IntegrationsSection } from "@/components/IntegrationsSection";
 import { btn2Cls, btnCls, cardCls, inputCls } from "@/components/ui";
 import {
   loadPlanDefaults,
@@ -280,6 +281,8 @@ export function SettingsView({
       </Section>
 
       {(signedIn || !authConfigured) && <CalibrationSection />}
+
+      {(signedIn || !authConfigured) && <IntegrationsSection />}
 
       <Section title="Motion">
         <label className="flex cursor-pointer items-start gap-3">
