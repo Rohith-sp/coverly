@@ -16,6 +16,7 @@ import db
 import jobs
 import reminders
 from config import get_settings
+from observability import init_observability
 
 log = logging.getLogger(__name__)
 POLL_INTERVAL_S = 2.0
@@ -107,7 +108,7 @@ def start_workers(
 
 
 async def _main() -> None:
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+    init_observability()
     cfg = get_settings()
     db.init_pool()
     conn = db.connect()

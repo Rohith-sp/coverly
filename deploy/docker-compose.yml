@@ -1,0 +1,64 @@
+# Oracle Cloud Always Free A1 (linux/arm64). Run from repo root:
+#   docker compose -f deploy/docker-compose.yml up -d --build
+services:
+  api:
+    build:
+      context: ../api
+    platform: linux/arm64
+    env_file: ./.env
+    environment:
+      RUN_MODE: api
+      ENV: production
+      LOG_FORMAT: json
+      TRUSTED_PROXIES: 172.28.0.0/24
+    expose:
+      - "8000"
+    restart: unless-stopped
+    networks:
+      - coverly
+
+  worker:
+    build:
+      context: ../api
+    platform: linux/arm64
+    command: ["python", "-m", "worker"]
+    env_file: ./.env
+    environment:
+      ENV: production
+      LOG_FORMAT: json
+    depends_on:
+      api:
+        condition: service_healthy
+    healthcheck:
+      disable: true
+    restart: unless-stopped
+    networks:
+      - coverly
+
+  caddy:
+    image: caddy:2
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      API_DOMAIN: ${API_DOMAIN:?set API_DOMAIN in deploy/.env}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      api:
+        condition: service_healthy
+    restart: unless-stopped
+    networks:
+      - coverly
+
+networks:
+  coverly:
+    ipam:
+      config:
+        - subnet: 172.28.0.0/24
+
+volumes:
+  caddy_data:
+  caddy_config:
