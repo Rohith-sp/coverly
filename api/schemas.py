@@ -250,6 +250,7 @@ class ResultOut(_Strict):
     progress: list[ItemProgress] = []
     summary: ProgressSummary | None = None
     calibration: Calibration | None = None
+    warnings: list[str] = []  # job-level notices, e.g. blocked transcripts
 
 
 class SchedulePace(_Strict):

@@ -59,6 +59,10 @@ class _JSONValidateFailed(LLMRequestError):
     """Groq rejected the model's own output as invalid JSON (400 json_validate_failed)."""
 
 
+class _ResponseFormatRejected(LLMRequestError):
+    """Provider returned 400 because it does not support `response_format`."""
+
+
 class LLMValidationError(LLMError):
     """Model output was not valid JSON for the schema, twice."""
 
@@ -98,6 +102,7 @@ _key_index: dict[str, int] = {}
 _blocked_until: dict[_Key, float] = {}
 _dead_keys: set[_Key] = set()  # keys rejected with 401/403, dropped for the process lifetime
 _provider_blocked: dict[str, float] = {}
+_no_json_mode: set[str] = set()  # providers that rejected `response_format`; process lifetime
 _DURATION_PART = re.compile(r"(\d+(?:\.\d+)?)(ms|s|m|h)")
 
 
@@ -109,6 +114,7 @@ def reset_limiters() -> None:
     _blocked_until.clear()
     _dead_keys.clear()
     _provider_blocked.clear()
+    _no_json_mode.clear()
     _key_index.clear()
     _bucket = None
 
@@ -340,6 +346,8 @@ async def _post(
                 if status < 500:
                     if status == 400 and _error_code(resp) == "json_validate_failed":
                         raise _JSONValidateFailed(f"{name} json_validate_failed", status)
+                    if status == 400 and "response_format" in body and _mentions_json(resp):
+                        raise _ResponseFormatRejected(f"{name} rejected response_format", status)
                     raise LLMRequestError(f"{name} returned HTTP {status}", status)
                 err_tries += 1
         if err_tries >= MAX_TRIES:
@@ -354,6 +362,11 @@ async def _post(
             delay,
         )
         await _sleep(delay)
+
+
+def _mentions_json(resp: httpx.Response) -> bool:
+    text = resp.text.lower()
+    return "response_format" in text or "json" in text
 
 
 def _error_code(resp: httpx.Response) -> str | None:
@@ -401,9 +414,17 @@ async def _post_chain(
             "response_format": {"type": "json_object"},
             "temperature": TEMPERATURE,
         }
+        if prov.name in _no_json_mode:
+            del body["response_format"]
         last = i == len(order) - 1
         try:
-            return await _post(client, prov, body, tier, settings, can_fall=not last)
+            try:
+                return await _post(client, prov, body, tier, settings, can_fall=not last)
+            except _ResponseFormatRejected:
+                _no_json_mode.add(prov.name)
+                log.warning("llm provider=%s rejected response_format; retrying without", prov.name)
+                del body["response_format"]
+                return await _post(client, prov, body, tier, settings, can_fall=not last)
         except _JSONValidateFailed:
             raise
         except LLMRequestError as exc:

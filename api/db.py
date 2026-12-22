@@ -249,6 +249,21 @@ PG_SCHEMA = (
     _SCHEMA_TEMPLATE.format(ts="TIMESTAMPTZ") + "\n" + _PLANS_USER_INDEX + "\n" + _PG_PARTIAL_INDEX
 )
 
+# Ordered, append-only migrations applied once each after the idempotent baseline schema
+# (counted as version 1). Each entry: (version, SQLite statements, Postgres statements).
+BASELINE_VERSION = 1
+MIGRATIONS: list[tuple[int, tuple[str, ...], tuple[str, ...]]] = [
+    (
+        2,
+        ("ALTER TABLE results ADD COLUMN warnings_json TEXT",),
+        ("ALTER TABLE results ADD COLUMN IF NOT EXISTS warnings_json TEXT",),
+    ),
+]
+_SCHEMA_VERSION_DDL = (
+    "CREATE TABLE IF NOT EXISTS schema_version ("
+    "version INTEGER PRIMARY KEY, applied_at {ts} NOT NULL DEFAULT CURRENT_TIMESTAMP)"
+)
+
 _pool: ConnectionPool[psycopg.Connection[Row]] | None = None
 _pool_dsn: str | None = None
 
@@ -417,6 +432,7 @@ def init_schema(conn: Connection) -> None:
         for stmt in _JOBS_QUEUE_INDEXES.split(";"):
             if stmt.strip():
                 conn.execute(stmt.strip())
+        _apply_migrations(conn)
         conn.commit()
         return
     sq = cast(sqlite3.Connection, conn._raw)
@@ -439,6 +455,25 @@ def init_schema(conn: Connection) -> None:
         if stmt.strip():
             conn.execute(stmt.strip())
     conn.commit()
+    conn.execute("BEGIN IMMEDIATE")  # serialize concurrent upgraders
+    _apply_migrations(conn)
+    conn.commit()
+
+
+def _apply_migrations(conn: Connection) -> None:
+    """Record the baseline, then run each pending migration once (caller holds the lock)."""
+    conn.execute(_SCHEMA_VERSION_DDL.format(ts="TIMESTAMPTZ" if conn.is_postgres else "TIMESTAMP"))
+    row = conn.execute("SELECT MAX(version) AS v FROM schema_version").fetchone()
+    current = int(row["v"]) if row and row["v"] is not None else 0
+    if current < BASELINE_VERSION:
+        conn.execute("INSERT INTO schema_version (version) VALUES (?)", (BASELINE_VERSION,))
+        current = BASELINE_VERSION
+    for version, sqlite_sql, pg_sql in MIGRATIONS:
+        if version <= current:
+            continue
+        for stmt in pg_sql if conn.is_postgres else sqlite_sql:
+            conn.execute(stmt)
+        conn.execute("INSERT INTO schema_version (version) VALUES (?)", (version,))
 
 
 def acquire_job_lock(conn: Connection) -> None:

@@ -110,3 +110,10 @@ def test_authenticated_users_get_separate_rate_buckets(
     codes_a = [client.post("/plans", json={}, headers=hdr("a")).status_code for _ in range(2)]
     assert codes_a[1] == 429
     assert client.post("/plans", json={}, headers=hdr("b")).status_code != 429
+
+
+def test_plans_owner_key_uses_proxy_aware_identity(trusted: None) -> None:
+    from routes import plans
+
+    r = _req("10.0.0.5", "9.9.9.9, 198.51.100.7, 10.0.0.2")
+    assert plans._owner_key(r, None) == main.client_key(r) == "ip:198.51.100.7"

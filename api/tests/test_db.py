@@ -228,3 +228,48 @@ def test_settings_errors_redact_credentials_and_parse_cors_and_bounds() -> None:
         Settings(max_topics=41)
     with pytest.raises(ValidationError):
         Settings(tag_confidence_min=1.5)
+
+
+def _versions(conn: db.Connection) -> list[int]:
+    rows = conn.execute("SELECT version FROM schema_version ORDER BY version").fetchall()
+    return [r["version"] for r in rows]
+
+
+def _result_cols(conn: db.Connection) -> set[str]:
+    return {str(r["name"]) for r in conn.execute("PRAGMA table_info(results)").fetchall()}
+
+
+def test_fresh_db_records_all_migrations(conn: db.Connection) -> None:
+    assert _versions(conn) == [1, *[v for v, _s, _p in db.MIGRATIONS]]
+    assert "warnings_json" in _result_cols(conn)
+
+
+def test_migrations_applied_once(conn: db.Connection) -> None:
+    db.init_schema(conn)
+    db.init_schema(conn)
+    assert _versions(conn) == [1, *[v for v, _s, _p in db.MIGRATIONS]]
+
+
+def test_upgrade_from_baseline(tmp_path: Path) -> None:
+    c = db.connect(tmp_path / "old.db")
+    db.init_schema(c)
+    c.execute("ALTER TABLE results DROP COLUMN warnings_json")
+    c.execute("DELETE FROM schema_version WHERE version > 1")
+    c.commit()
+    assert "warnings_json" not in _result_cols(c)
+    db.init_schema(c)
+    assert "warnings_json" in _result_cols(c)
+    assert _versions(c)[0] == 1 and len(_versions(c)) == 1 + len(db.MIGRATIONS)
+    c.close()
+
+
+def test_upgrade_from_pre_versioning_db(tmp_path: Path) -> None:
+    c = db.connect(tmp_path / "legacy.db")
+    db.init_schema(c)
+    c.execute("DROP TABLE schema_version")
+    c.execute("ALTER TABLE results DROP COLUMN warnings_json")
+    c.commit()
+    db.init_schema(c)
+    assert "warnings_json" in _result_cols(c)
+    assert _versions(c)[0] == 1
+    c.close()

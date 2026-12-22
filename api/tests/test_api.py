@@ -666,3 +666,33 @@ def test_reason_mentions_best_available_depth() -> None:
     assert items[0].reason == (
         "Covers JWT at deep depth in 10 min; best available: covers JWT at intro depth"
     )
+
+
+def test_blocked_transcripts_tracked_and_not_cached(
+    conn: db.Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    v1 = _video("v1")
+    jobs._store_videos(conn, [v1])
+
+    async def fake_tr(vid: str, _l: list[str], _s: object = None) -> Transcript:
+        return Transcript(video_id=vid, language=None, source="none", lines=[], blocked=True)
+
+    monkeypatch.setattr(transcripts, "fetch_transcript", fake_tr)
+    run = jobs._Run("j")
+    asyncio.run(jobs._fetch_transcripts(run, {"t0": ["v1"]}, {"v1": v1}, "en", 1))
+    assert run.blocked == {"v1"}
+    assert conn.execute("SELECT COUNT(*) AS n FROM transcripts").fetchone() == {"n": 0}
+
+
+def test_result_warnings_roundtrip(client: TestClient, conn: db.Connection) -> None:
+    pid = _plan(client, "1")
+    conn.execute(
+        "INSERT INTO results (plan_id, items_json, uncovered_json, total_minutes, warnings_json)"
+        " VALUES (?, '[]', '[]', 0, ?)",
+        (pid, '["2 transcripts were blocked by YouTube from the server IP; coverage is reduced."]'),
+    )
+    conn.commit()
+    body = client.get(f"/plans/{pid}/result").json()
+    assert body["warnings"] == [
+        "2 transcripts were blocked by YouTube from the server IP; coverage is reduced."
+    ]

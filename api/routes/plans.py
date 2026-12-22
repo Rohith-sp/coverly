@@ -239,9 +239,12 @@ def update_topics(plan_id: PlanIdPath, body: TopicsUpdate, conn: Conn, user: Cur
 
 
 def _owner_key(request: Request, user: AuthUser | None) -> str:
+    """Per-user limit key; same `user:<id>`/`ip:<addr>` format as the rate limiter."""
+    import main  # lazy: main imports this module's router
+
     if user is not None:
-        return f"u:{user.user_id}"
-    return f"ip:{request.client.host if request.client else 'unknown'}"
+        return f"user:{user.user_id}"
+    return main.client_key(request)
 
 
 def _limit_error(code: str, message: str, retry_after_s: int) -> HTTPException:
