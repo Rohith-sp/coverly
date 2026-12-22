@@ -32,6 +32,13 @@
   - Transcripts: `RequestBlocked` flagged (`Transcript.blocked`), not cached, reported in `ResultOut.warnings`; optional `TRANSCRIPT_PROXY_URL`.
   - Ops: `schema_version` + `db.MIGRATIONS`, Sentry (`SENTRY_DSN`, sentry-sdk 2.78), `LOG_FORMAT=json`, `/health/ready`, `deploy/` compose (api + worker + Caddy) for Oracle A1, GitHub Actions CI, `/privacy` + `/terms` pages, web shows limit codes, login redirect on 401, result warnings.
   - Not verified: Postgres paths (SKIP LOCKED, migrations, leader lock), live Gemini/OpenRouter, ARM64 build, CI on GitHub, live deploy. Follow-ups: web Sentry, legal contact (`TODO-contact`), P1 items.
+- Production P1 + follow-ups:
+  - Shared caches: normalized search cache key (`search.cache_key`), `tag_cache` (segment, topic hash incl. `TAG_PROMPT_VERSION` + model, text hash; negatives cached).
+  - Curated channel index (`pipeline/channels.py`, `api/data/channels.json`): BM25 local search first, one `search.list` fallback; refresh CLI + daily leader refresh (`CHANNEL_INDEX_REFRESH_HOUR_UTC`, `maintenance_runs`). Handles in channels.json are unreviewed.
+  - Home transcript worker: `TRANSCRIPT_MODE=local|remote|auto`, `transcript_tasks` queue, `python -m worker --role transcripts` (docs/DEPLOY.md §7).
+  - Live token count per tag batch; merged transcript warnings; 429 `too_many_concurrent_runs` carries `plan_id` (web links it); undo Done reverts calibration when unchanged since; footer/legal link to GitHub repo/issues; web Sentry (`NEXT_PUBLIC_SENTRY_DSN`); prd.md §9/§10.1 synced.
+  - Migrations 1-7; runner applies every unrecorded version. Postgres integration tests (`TEST_PG_URL`, 16 tests) pass on Postgres 16 and run in CI.
+  - Not verified: Supabase pooler/sslmode specifics, live Gemini/OpenRouter, real YouTube channel refresh, live deploy, Sentry with a real DSN.
 
 ## In progress
 - Nothing; v0 + Supabase Postgres + Supabase Auth complete pending `SUPABASE_URL` / `NEXT_PUBLIC_SUPABASE_URL` / `NEXT_PUBLIC_SUPABASE_ANON_KEY` in `.env` files and a live run.
