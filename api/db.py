@@ -259,6 +259,21 @@ MIGRATIONS: list[tuple[int, tuple[str, ...], tuple[str, ...]]] = [
         ("ALTER TABLE results ADD COLUMN IF NOT EXISTS warnings_json TEXT",),
     ),
     (
+        3,
+        (
+            "CREATE TABLE IF NOT EXISTS tag_cache ("
+            "segment_id TEXT NOT NULL, topic_hash TEXT NOT NULL, text_hash TEXT NOT NULL,"
+            " result_json TEXT NOT NULL, created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,"
+            " PRIMARY KEY (segment_id, topic_hash, text_hash))",
+        ),
+        (
+            "CREATE TABLE IF NOT EXISTS tag_cache ("
+            "segment_id TEXT NOT NULL, topic_hash TEXT NOT NULL, text_hash TEXT NOT NULL,"
+            " result_json TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,"
+            " PRIMARY KEY (segment_id, topic_hash, text_hash))",
+        ),
+    ),
+    (
         4,
         (
             "CREATE TABLE IF NOT EXISTS channel_index (channel_id TEXT PRIMARY KEY,"
@@ -486,13 +501,15 @@ def init_schema(conn: Connection) -> None:
 def _apply_migrations(conn: Connection) -> None:
     """Record the baseline, then run each pending migration once (caller holds the lock)."""
     conn.execute(_SCHEMA_VERSION_DDL.format(ts="TIMESTAMPTZ" if conn.is_postgres else "TIMESTAMP"))
-    row = conn.execute("SELECT MAX(version) AS v FROM schema_version").fetchone()
-    current = int(row["v"]) if row and row["v"] is not None else 0
-    if current < BASELINE_VERSION:
+    rows = conn.execute("SELECT version FROM schema_version").fetchall()
+    applied = {int(r["version"]) for r in rows}
+    if not applied:
         conn.execute("INSERT INTO schema_version (version) VALUES (?)", (BASELINE_VERSION,))
-        current = BASELINE_VERSION
+        applied.add(BASELINE_VERSION)
+    # Apply every unrecorded version (not just ones above the max), so a migration
+    # merged out of order is never skipped. Each step must stay idempotent.
     for version, sqlite_sql, pg_sql in MIGRATIONS:
-        if version <= current:
+        if version in applied or version <= BASELINE_VERSION:
             continue
         for stmt in pg_sql if conn.is_postgres else sqlite_sql:
             conn.execute(stmt)
