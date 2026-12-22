@@ -114,7 +114,7 @@ This is a **weighted set cover** problem, solved with the greedy approximation a
 
 ### F5 — Search
 - For each topic, build **one** query: `"{topic} {module context} tutorial"`, plus `hindi` when language is `hi`.
-- Exactly **one** `search.list` call per topic (100 units): `type=video`, `maxResults=10`, `relevanceLanguage` set from the language setting. No `videoCaption` filter and no retry search; videos without captions are handled by the F6 fallback instead of a second 100-unit call.
+- The curated channel index is searched first. If it yields too little, at most **one** `search.list` call per topic (100 units): `type=video`, `maxResults=25` (`SEARCH_RESULTS_PER_TOPIC`), `relevanceLanguage` set from the language setting. No `videoCaption` filter and no retry search; videos without captions are handled by the F6 fallback instead of a second 100-unit call.
 - Deduplicate video IDs across topics. One video often matches several topics, and that overlap is exactly what set cover exploits.
 
 ### F6 — Metadata and transcripts
@@ -197,28 +197,30 @@ api/ (FastAPI)
 - **Universe U** = plan topics `t`, each with required depth `d_req(t)` from the level setting:
   - `beginner` → 1, `interview` → 2, `deep` → 3
 - **Candidates S** = segments `s` with duration `dur(s)` in minutes and a tag set.
-- Segment `s` **covers** topic `t` if it has a tag with `depth ≥ d_req(t)` and `confidence ≥ 0.6`.
-- For `beginner`, also penalize depth-3 tags (too advanced): treat them as covering but add +20% cost.
+- Segment `s` **covers** topic `t` if it has a tag with `depth ≥ d_req(t)` and `confidence ≥ TAG_CONFIDENCE_MIN` (0.6).
+- **Depth fallback:** if no confident tag reaches `d_req(t)`, the topic's deepest confident tag covers it, and the result reason says "best available".
+- For `beginner`, depth-3 tags (too advanced) still cover but add +20% cost.
 
 ### 9.2 Quality score q(s) ∈ [0.5, 1.5]
-Computed per video, inherited by its segments:
+Computed per video, inherited by its segments. Every term is on an absolute [0, 1] scale, so q does not depend on the candidate pool:
 
 ```
-engagement = like_count / max(view_count, 1)          → percentile-normalized within candidate pool
-popularity = log10(view_count + 1)                    → normalized
+popularity = clamp((log10(view_count + 1) - 3) / 3, 0, 1)
+engagement = clamp(smoothed_like_rate / 0.04, 0, 1)
+             smoothed_like_rate = (likes + 0.01*1000) / (views + 1000)   # like rate smoothed toward 1% over a 1k-view prior
 recency    = 1.0 in v0 (constant; the parser does not flag fast-moving topics yet)
              v1: 1.0 if published < 3 years, else 0.8, for topics the parser flags `fast_moving`
 captions   = 1.0 if real transcript, 0.7 if metadata-only
 
-q = 0.5 + (0.4*engagement + 0.3*popularity + 0.2*recency + 0.1*captions)
+q = 0.5 + 0.4*engagement + 0.3*popularity + 0.2*recency + 0.1*captions
 ```
 
 ### 9.3 Cost
 ```
-cost(s) = dur(s) / q(s)
+cost(s) = max(dur(s), MIN_TOPIC_MINUTES) / q(s)
          + switch_penalty   (2 min if s is from a video not yet selected; 0 if same video as an already chosen segment)
 ```
-The switch penalty encourages finishing coverage inside videos you're already watching instead of hopping channels.
+`MIN_TOPIC_MINUTES` (default 10) is a cost floor so very short segments are not over-favoured. The switch penalty encourages finishing coverage inside videos you're already watching instead of hopping channels.
 
 ### 9.4 Greedy set cover
 ```
@@ -238,15 +240,22 @@ Greedy gives a known approximation bound of roughly ln(|U|) against the optimum,
 
 ### 9.5 Post-processing and ordering
 1. **Prune:** remove any chosen segment whose topics are all covered by other chosen segments (a reverse pass).
-2. **Merge:** adjacent or overlapping segments from the same video become one range.
-3. **Order:** sort by the earliest module/topic index each item covers (follows the syllabus order). Ties → keep a video's segments together.
+2. **Extend:** grow each pick with adjacent same-video segments (a topic-tagged neighbour first, else the next one) until it reaches `MIN_TOPIC_MINUTES` (default 10) or the whole video, staying within budget.
+3. **Merge:** adjacent or overlapping segments from the same video become one range.
+4. **Order:** sort by the earliest module/topic index each item covers (follows the syllabus order). Ties → keep a video's segments together.
+
+### 9.6 Recovery passes and search filters
+- **Second tagging pass:** topics still uncovered after the greedy run get one extra tagging pass over the next-ranked `TAG_VIDEOS_PER_TOPIC` videos, then the cover is recomputed.
+- **Title-match last resort:** topics with no confident tag at all are matched by title/description (depth 1, confidence 0.5, reason "matched by title; not verified from transcript").
+- **Search defaults:** `SEARCH_RESULTS_PER_TOPIC=25`. Candidates under 120 s, live/upcoming, or below `MIN_VIDEO_VIEWS` (1000) are dropped, unless that would empty the topic; then its best 3 stay.
+- **Shared tag cache:** tags for a `(video, topic vocabulary)` pair are cached and shared across plans, so repeat videos cost no LLM tokens.
 
 ## 10. External services
 
 ### 10.1 YouTube Data API v3 quota
 - Default project quota is **10,000 units/day**; `search.list` costs **100 units**, `videos.list` costs **1 unit** per call (verify current numbers in the Google Cloud console before relying on them).
-- v0 budget per run: 1 search per topic → 40 topics max = at most 4,000 units (no retry searches, see F5) + a few `videos.list` calls. That is 2 full-size runs per day, more when the search cache hits. Hence the 40-topic cap and caching.
-- Cache search results by `(query, language)` for 7 days.
+- Each topic is looked up in the curated channel index first. Only if that yields too little, at most one `search.list` per topic is issued as a fallback (no caption filter, no retry searches, see F5). 40 topics max = at most 4,000 units worst case, plus a few `videos.list` calls (always batched by 50). That is 2 full-size runs per day in the worst case, many more when the index and caches hit. Hence the 40-topic cap and caching.
+- Cache search results by normalized `(query, language)` for 7 days; cache metadata and transcripts permanently.
 
 ### 10.2 Transcripts
 - `youtube-transcript-api` is unofficial and depends on YouTube's internal endpoints; it can break or be rate-limited, and its use is a terms-of-service grey area. Keep it behind `transcripts.py` with a clean interface so the source can be swapped, and keep the app personal/private until that is resolved.
