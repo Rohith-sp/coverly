@@ -41,7 +41,7 @@ export default function TermsPage() {
           <ul className="space-y-2 text-sm leading-relaxed text-ink-2">
             <li>To the extent the law allows, we are not liable for losses from using the service.</li>
             <li>We may change or stop the service, and may update these terms. The date above shows the latest version.</li>
-            <li>Questions or requests: TODO-contact.</li>
+            <li>Questions or requests: <a className={linkCls} href="https://github.com/Rohith-sp/coverly/issues" rel="noopener noreferrer">open an issue on GitHub</a>.</li>
           </ul>
         </section>
       </div>

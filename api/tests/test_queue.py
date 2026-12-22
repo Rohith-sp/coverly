@@ -148,6 +148,7 @@ def test_per_user_concurrent_and_daily_limits(
     r = client.post(f"/plans/{other}/run")
     assert r.status_code == 429
     assert r.json()["detail"]["code"] == "too_many_concurrent_runs"
+    assert r.json()["detail"]["plan_id"] == pid
     assert int(r.headers["Retry-After"]) > 0
     conn.execute("UPDATE jobs SET status='done'")
     conn.commit()
@@ -220,3 +221,14 @@ def test_worker_runs_queued_job_to_failure_gracefully(
     assert asyncio.run(worker.run_pending()) == 1
     row = conn.execute("SELECT status, claimed_by FROM jobs WHERE id=?", (jid,)).fetchone()
     assert row is not None and row["status"] in ("done", "failed") and row["claimed_by"]
+
+
+def test_transcript_warnings_one_message_per_cause() -> None:
+    from jobs import transcript_warnings
+
+    assert transcript_warnings(0, 0, 0) == []
+    both = transcript_warnings(3, 1, 2)
+    assert len(both) == 1 and "blocked by YouTube" in both[0] and "timed out" in both[0]
+    assert len(transcript_warnings(3, 0, 0)) == 1
+    assert len(transcript_warnings(0, 4, 0)) == 1
+    assert len(transcript_warnings(0, 4, 2)) == 1

@@ -82,6 +82,7 @@ export function ReviewEditor({ plan }: { plan: PlanOut }) {
   const [dirty, setDirty] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [runningPlanId, setRunningPlanId] = useState<string | null>(null);
 
   const total = modules.reduce((n, m) => n + m.topics.length, 0);
   const over = total > MAX_TOPICS;
@@ -162,6 +163,7 @@ export function ReviewEditor({ plan }: { plan: PlanOut }) {
         router.push(loginHref(`/plans/${plan.plan_id}/review`));
         return;
       }
+      setRunningPlanId(err instanceof ApiError ? (err.planId ?? null) : null);
       setError(err instanceof Error ? err.message : "Something went wrong.");
       setBusy(false);
     }
@@ -362,6 +364,11 @@ export function ReviewEditor({ plan }: { plan: PlanOut }) {
       )}
 
       {error && <ErrorBox message={error} />}
+      {error && runningPlanId && (
+        <Link href={`/plans/${runningPlanId}/run`} className="text-sm underline">
+          Open running plan
+        </Link>
+      )}
 
       {/* Sticky action bar keeps the primary action reachable on long trees. */}
       <div className="sticky bottom-3 z-20 flex flex-col gap-3 rounded-2xl border border-line-strong bg-surface/95 p-3 shadow-pop backdrop-blur sm:flex-row sm:items-center sm:justify-between sm:p-4">

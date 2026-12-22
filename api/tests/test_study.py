@@ -96,6 +96,25 @@ def test_calibration_ema_once_per_done_and_reset(client: TestClient, conn: db.Co
     assert client.delete("/me/calibration").json() == {"ratio": 1.4, "samples": 0}
 
 
+def test_undo_done_reverts_calibration_unless_superseded(
+    client: TestClient, conn: db.Connection
+) -> None:
+    pid = _seed(conn, ITEMS)
+    _put(client, pid, KEYS[0], status="done", minutes_spent=20)
+    undo = _put(client, pid, KEYS[0], status="todo")
+    assert undo["calibration"] == {"ratio": 1.4, "samples": 0}
+    # Re-Done then a later Done on another item: undoing the first leaves calibration alone.
+    _put(client, pid, KEYS[0], status="done", minutes_spent=20)
+    later = _put(client, pid, KEYS[2], status="done", minutes_spent=30)
+    after_two = later["calibration"]
+    assert after_two["samples"] == 2  # type: ignore[index]
+    undo2 = _put(client, pid, KEYS[0], status="todo")
+    assert undo2["calibration"] == after_two
+    # Undoing the latest Done (no later change) reverts it; a one-tap Done never touches it.
+    _put(client, pid, KEYS[1], status="done")
+    assert _put(client, pid, KEYS[1], status="todo")["calibration"] == after_two
+
+
 def test_progress_validation_and_orphans(client: TestClient, conn: db.Connection) -> None:
     pid = _seed(conn, ITEMS)
     assert (

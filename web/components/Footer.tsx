@@ -37,7 +37,7 @@ export function Footer() {
               </Link>
             </li>
             <li>
-              <a href="#" className={linkCls}>
+              <a href="https://github.com/Rohith-sp/coverly" target="_blank" rel="noopener noreferrer" className={linkCls}>
                 GitHub
               </a>
             </li>

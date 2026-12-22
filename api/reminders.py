@@ -18,10 +18,12 @@ import push
 import sessions
 import sync
 from config import get_settings
+from pipeline import channels
 
 log = logging.getLogger(__name__)
 INTERVAL_S = 60.0
 LEADER_LOCK_KEY = 726383
+_refresh_tasks: set["asyncio.Task[bool]"] = set()
 _leader_conn: psycopg.Connection[Any] | None = None
 
 
@@ -75,6 +77,10 @@ async def run_once(http: httpx.AsyncClient, now: datetime | None = None) -> None
     for ukey in due:
         await sync.run_if_due(http, ukey)
     await push.tick(now)
+    if not _refresh_tasks:  # long job: run beside the loop, never two at once
+        task = asyncio.create_task(channels.maybe_daily_refresh(http, now))
+        _refresh_tasks.add(task)
+        task.add_done_callback(_refresh_tasks.discard)
 
 
 async def loop(http: httpx.AsyncClient) -> None:

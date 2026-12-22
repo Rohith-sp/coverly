@@ -13,6 +13,7 @@ import math
 import unicodedata
 from collections import Counter
 from dataclasses import dataclass, field
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import NamedTuple
 
@@ -323,6 +324,57 @@ async def refresh(
         stats.units,
     )
     return stats
+
+
+def claim_daily_run(conn: db.Connection, name: str, today: date) -> bool:
+    """Atomically claim `name` for the UTC date `today`; True for exactly one caller per day."""
+    cur = conn.execute(
+        "INSERT INTO maintenance_runs (name, last_run_date) VALUES (?, ?)"
+        " ON CONFLICT (name) DO UPDATE SET last_run_date = excluded.last_run_date"
+        " WHERE maintenance_runs.last_run_date < excluded.last_run_date",
+        (name, today.isoformat()),
+    )
+    conn.commit()
+    return cur.rowcount == 1
+
+
+async def maybe_daily_refresh(http: httpx.AsyncClient, now: datetime | None = None) -> bool:
+    """Run the index refresh at most once per UTC day, from CHANNEL_INDEX_REFRESH_HOUR_UTC on.
+
+    Call only from the leader. Claimed before running, so a crash is not retried the same day
+    (YouTube quota is scarce). Returns True if a refresh ran.
+    """
+    cfg = get_settings()
+    now = now or datetime.now(UTC)
+    if (
+        not cfg.channel_index_enabled
+        or not cfg.youtube_api_key
+        or now.hour < cfg.channel_index_refresh_hour_utc
+    ):
+        return False
+
+    def _claim() -> bool:
+        conn = db.connect()
+        try:
+            return claim_daily_run(conn, "channel_index_refresh", now.date())
+        finally:
+            conn.close()
+
+    if not await asyncio.to_thread(_claim):
+        return False
+
+    def _open() -> db.Connection:
+        return db.connect()
+
+    conn = await asyncio.to_thread(_open)
+    try:
+        await refresh(http, cfg.youtube_api_key, conn, load_handles(), cfg.channel_index_max_pages)
+    except (httpx.HTTPError, OSError, ValueError):
+        log.exception("stage=channels daily refresh failed")
+        return False
+    finally:
+        conn.close()
+    return True
 
 
 async def _cli(max_pages: int) -> RefreshStats:

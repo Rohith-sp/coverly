@@ -159,20 +159,55 @@ def save_progress(
     else:
         minutes, done_at, position = None, None, None
     cal = load_calibration(conn, ukey)
-    became_done = body.status == "done" and (prior is None or prior.status != "done")
-    if became_done and body.minutes_spent is not None:
-        cal = Calibration(
-            ratio=sched.update_ratio(cal.ratio, body.minutes_spent, range_seconds(item) / 60),
-            samples=cal.samples + 1,
-        )
-        _write_calibration(conn, ukey, cal)
+    snap = conn.execute(
+        "SELECT cal_prev_ratio, cal_prev_samples, cal_after_ratio FROM item_progress"
+        " WHERE user_key=? AND plan_id=? AND item_key=?",
+        (ukey, plan_id, key),
+    ).fetchone()
+    # Snapshot columns: (prev_ratio, prev_samples, after_ratio) of the EMA step this row applied.
+    prev_ratio = prev_samples = after_ratio = None
+    if snap is not None and snap["cal_prev_samples"] is not None:
+        prev_ratio = float(snap["cal_prev_ratio"])
+        prev_samples = int(snap["cal_prev_samples"])
+        after_ratio = float(snap["cal_after_ratio"])
+    if body.status == "done" and prior is not None and prior.status == "done":
+        pass  # still Done: keep the snapshot
+    elif body.status == "done":
+        if body.minutes_spent is not None:
+            prev_ratio, prev_samples = cal.ratio, cal.samples
+            cal = Calibration(
+                ratio=sched.update_ratio(cal.ratio, body.minutes_spent, range_seconds(item) / 60),
+                samples=cal.samples + 1,
+            )
+            after_ratio = cal.ratio
+            _write_calibration(conn, ukey, cal)
+        else:
+            prev_ratio = prev_samples = after_ratio = None
+    else:
+        # Leaving Done (or never Done): revert this item's EMA step, but only if no later Done
+        # (or reset) changed the calibration since. Otherwise leave it: a clean revert is then
+        # impossible without replaying history, and one EMA sample moves the ratio little.
+        was_done = prior is not None and prior.status == "done"
+        if (
+            was_done
+            and prev_ratio is not None
+            and prev_samples is not None
+            and cal.samples == prev_samples + 1
+            and cal.ratio == after_ratio
+        ):
+            cal = Calibration(ratio=prev_ratio, samples=prev_samples)
+            _write_calibration(conn, ukey, cal)
+        prev_ratio = prev_samples = after_ratio = None
     conn.execute(
         "INSERT INTO item_progress (user_key, plan_id, item_key, status, minutes_spent, note,"
-        " position_s, done_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?)"
+        " position_s, done_at, updated_at, cal_prev_ratio, cal_prev_samples, cal_after_ratio)"
+        " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)"
         " ON CONFLICT (user_key, plan_id, item_key) DO UPDATE SET status=excluded.status,"
         " minutes_spent=excluded.minutes_spent, note=excluded.note,"
         " position_s=excluded.position_s, done_at=excluded.done_at,"
-        " updated_at=excluded.updated_at",
+        " updated_at=excluded.updated_at, cal_prev_ratio=excluded.cal_prev_ratio,"
+        " cal_prev_samples=excluded.cal_prev_samples,"
+        " cal_after_ratio=excluded.cal_after_ratio",
         (
             ukey,
             plan_id,
@@ -183,6 +218,9 @@ def save_progress(
             position,
             None if done_at is None else db.utc_param(conn, done_at),
             db.utc_param(conn, now),
+            prev_ratio,
+            prev_samples,
+            after_ratio,
         ),
     )
     conn.commit()

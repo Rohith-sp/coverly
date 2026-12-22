@@ -405,12 +405,13 @@ async def tag_segments(
     topics: list[Topic],
     segments: list[Segment],
     settings: Settings | None = None,
-    on_batch: Callable[[int, int], Awaitable[None]] | None = None,
+    on_batch: Callable[[int, int, int], Awaitable[None]] | None = None,
     cache: TagCache | None = None,
 ) -> TagOutcome:
     """Tag segments in bounded concurrent batches. Failed batches are skipped, never raised.
 
-    `on_batch(done, total)` is awaited after each batch finishes (progress / heartbeat).
+    `on_batch(done, total, tokens)` is awaited after each batch finishes (progress / heartbeat);
+    `tokens` is what that batch spent.
     With `cache`, (segment, topic) pairs found there (negatives included) are not sent to the
     LLM; only each segment's missing topics are asked, and the answers come back in
     `TagOutcome.new_entries` for the caller to persist. `cache=None` disables caching.
@@ -464,7 +465,7 @@ async def tag_segments(
             out = await _tag_batch(client, index, sub, batch, settings)
         finished += 1
         if on_batch is not None:
-            await on_batch(finished, len(work))
+            await on_batch(finished, len(work), out[1])
         return out
 
     tasks = [asyncio.ensure_future(run_one(i)) for i in range(len(work))]

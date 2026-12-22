@@ -88,6 +88,18 @@ def active_runs_for_owner(conn: db.Connection, owner_key: str) -> int:
     return 0 if row is None else int(row["n"])
 
 
+def active_plan_for_owner(conn: db.Connection, owner_key: str) -> str | None:
+    """Plan id of the owner's most recent unfinished job (same filter as active_runs_for_owner)."""
+    cutoff = db.utc_cutoff(conn, minutes=STALE_JOB_MINUTES)
+    row = conn.execute(
+        "SELECT plan_id FROM jobs WHERE owner_key = ? AND status NOT IN ('done','failed')"
+        " AND (status = 'queued' OR heartbeat_at >= ? OR updated_at >= ?)"
+        " ORDER BY started_at DESC LIMIT 1",
+        (owner_key, cutoff, cutoff),
+    ).fetchone()
+    return None if row is None else str(row["plan_id"])
+
+
 def runs_today_for_owner(conn: db.Connection, owner_key: str) -> int:
     """Jobs enqueued today (UTC) by `owner_key`."""
     row = conn.execute(
@@ -862,11 +874,13 @@ async def _stage_tag(
     lo, hi = pct
     await run.update("tagging", lo, f"Tagging {len(chosen)} segments")
     tags: list[Tag] = []
+    base_tokens = run.tokens
     if not cfg.groq_api_keys:
         notes.append("no GROQ_API_KEY configured, tagging skipped")
     elif chosen:
 
-        async def on_batch(done: int, total: int) -> None:
+        async def on_batch(done: int, total: int, used: int) -> None:
+            run.tokens += used  # live count; the throttled write below persists it
             # Per-batch progress doubles as the job heartbeat: a rate-limited tagging stage can
             # run for many minutes, and a silent job is reported stale (failed) by GET /jobs.
             await run.update_throttled(
@@ -886,7 +900,7 @@ async def _stage_tag(
             notes.append("tagging failed")
         else:
             tags = tout.tags
-            run.tokens += tout.tokens
+            run.tokens = max(run.tokens, base_tokens + tout.tokens)  # per-batch adds already in
             if cache is not None:
                 log.info("job_id=%s stage=tag cache_hits=%d", run.job_id, tout.cache_hits)
                 await asyncio.to_thread(_with_conn, lambda c: _store_tag_cache(c, tout.new_entries))
@@ -948,6 +962,32 @@ def _build_segments(
         if v is not None:
             segments.extend(segment.build_segments(v, tr, window_s))
     return segments
+
+
+def transcript_warnings(blocked: int, remote_ok: int, remote_timeouts: int) -> list[str]:
+    """One user-facing message per cause. Blocked-by-YouTube and home-worker timeouts usually
+    share a cause (the server IP is blocked and the home worker was offline or slow), so they
+    are merged instead of reported twice."""
+    if blocked and remote_timeouts:
+        return [
+            f"{blocked} transcripts were blocked by YouTube from the server IP and "
+            f"{remote_timeouts} timed out waiting for the home transcript worker"
+            f"{f' ({remote_ok} arrived)' if remote_ok else ''}; coverage is reduced."
+        ]
+    out: list[str] = []
+    if remote_timeouts:
+        out.append(
+            f"{remote_timeouts} transcripts timed out waiting for the home transcript "
+            f"worker ({remote_ok} arrived); coverage is reduced."
+        )
+    elif remote_ok:
+        out.append(f"{remote_ok} transcripts were fetched by the home transcript worker.")
+    if blocked:
+        out.append(
+            f"{blocked} transcripts were blocked by YouTube from the server IP; "
+            "coverage is reduced."
+        )
+    return out
 
 
 async def _pipeline(
@@ -1028,20 +1068,9 @@ async def _pipeline(
             run.remote_ok,
             run.remote_timeouts,
         )
-        if run.remote_timeouts:
-            warning = (
-                f"{run.remote_timeouts} transcripts timed out waiting for the home transcript "
-                f"worker ({run.remote_ok} arrived); coverage is reduced."
-            )
-        else:
-            warning = f"{run.remote_ok} transcripts were fetched by the home transcript worker."
-        result = result.model_copy(update={"warnings": [*result.warnings, warning]})
-    if run.blocked:
-        warning = (
-            f"{len(run.blocked)} transcripts were blocked by YouTube from the server IP; "
-            "coverage is reduced."
-        )
-        log.warning("job_id=%s stage=transcript warning=%s", run.job_id, warning)
+    for warning in transcript_warnings(len(run.blocked), run.remote_ok, run.remote_timeouts):
+        if run.blocked:
+            log.warning("job_id=%s stage=transcript warning=%s", run.job_id, warning)
         result = result.model_copy(update={"warnings": [*result.warnings, warning]})
     return result
 
