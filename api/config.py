@@ -104,6 +104,14 @@ class Settings(BaseSettings):
     require_auth: bool = False
     trusted_proxies: str = ""
     transcript_proxy_url: str = ""
+    transcript_mode: Literal["local", "remote", "auto"] = "local"
+    transcript_remote_wait_s: float = Field(default=180.0, ge=0.0)
+    transcript_block_cooldown_s: float = Field(default=600.0, ge=0.0)
+    transcript_worker_concurrency: int = Field(default=4, ge=1, le=16)
+    transcript_worker_delay_s: float = Field(default=1.0, ge=0.0)
+    transcript_claim_stale_s: int = Field(default=120, ge=10)
+    transcript_retry_backoff_s: int = Field(default=300, ge=0)
+    transcript_max_attempts: int = Field(default=3, ge=1)
     log_format: Literal["json", "text"] = "text"
     sentry_dsn: str = ""
     sentry_environment: str = ""

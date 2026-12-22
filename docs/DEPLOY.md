@@ -70,3 +70,53 @@ Edit `deploy/.env`, then `docker compose -f deploy/docker-compose.yml up -d` (re
 - `TOKEN_ENCRYPTION_KEY`: changing it makes stored Google refresh tokens unreadable; users must reconnect Calendar.
 - DB password: reset in Supabase, update `DB_URL`, restart.
 - Never commit `deploy/.env` (it is gitignored).
+
+## 7. Home transcript worker
+
+YouTube blocks transcript fetches from cloud IPs. A worker on a residential connection (home PC, Raspberry Pi) claims transcript tasks from the shared Postgres DB and writes results to the shared `transcripts` cache. The cloud job waits for them and degrades gracefully (blocked warning) on timeout.
+
+Cloud API/worker `.env`:
+
+```
+TRANSCRIPT_MODE=auto            # local first; queue for the home worker once YouTube blocks us
+# TRANSCRIPT_MODE=remote        # never fetch from the cloud IP
+TRANSCRIPT_REMOTE_WAIT_S=180    # per-video wait before giving up
+TRANSCRIPT_BLOCK_COOLDOWN_S=600 # auto: skip local fetches this long after a block
+```
+
+Home machine:
+
+```bash
+git clone <repo> && cd <repo>/api
+python3.12 -m venv .venv && source .venv/bin/activate && pip install -r requirements.txt
+cat > .env <<'ENV'
+DB_URL=postgresql://...        # Supabase connection pooler URL
+TRANSCRIPT_WORKER_CONCURRENCY=4
+TRANSCRIPT_WORKER_DELAY_S=1.0
+# TRANSCRIPT_PROXY_URL=        # optional
+ENV
+python -m worker --role transcripts     # or WORKER_ROLE=transcripts
+```
+
+The transcripts role runs only the task loop: no migrations, reminders or job claiming (`--role all` runs both; default `jobs`). The cloud side must run first so the `transcript_tasks` table exists (migration 5).
+
+systemd user unit, `~/.config/systemd/user/coverly-transcripts.service`:
+
+```ini
+[Unit]
+Description=Coverly home transcript worker
+After=network-online.target
+
+[Service]
+WorkingDirectory=%h/coverly/api
+ExecStart=%h/coverly/api/.venv/bin/python -m worker --role transcripts
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=default.target
+```
+
+Enable with `systemctl --user enable --now coverly-transcripts` (and `loginctl enable-linger $USER` to run while logged out).
+
+Security: the DB credentials live on the home machine. Use the Supabase connection pooler URL and, if possible, a restricted Postgres role limited to `SELECT` on `videos`, `INSERT/UPDATE` on `transcripts`, `UPDATE` on `videos.has_transcript`, and `SELECT/UPDATE` on `transcript_tasks` (role management is not automated here). Rotate the DB password if the machine is compromised. Stale claims (silent worker for `TRANSCRIPT_CLAIM_STALE_S`, default 120 s) are requeued automatically; failed tasks retry after `TRANSCRIPT_RETRY_BACKOFF_S` up to `TRANSCRIPT_MAX_ATTEMPTS`.
