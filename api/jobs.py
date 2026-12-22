@@ -866,7 +866,8 @@ async def _stage_tag(
         notes.append("no GROQ_API_KEY configured, tagging skipped")
     elif chosen:
 
-        async def on_batch(done: int, total: int) -> None:
+        async def on_batch(done: int, total: int, used: int) -> None:
+            run.tokens += used  # live count; the throttled write below persists it
             # Per-batch progress doubles as the job heartbeat: a rate-limited tagging stage can
             # run for many minutes, and a silent job is reported stale (failed) by GET /jobs.
             await run.update_throttled(
@@ -886,7 +887,6 @@ async def _stage_tag(
             notes.append("tagging failed")
         else:
             tags = tout.tags
-            run.tokens += tout.tokens
             if cache is not None:
                 log.info("job_id=%s stage=tag cache_hits=%d", run.job_id, tout.cache_hits)
                 await asyncio.to_thread(_with_conn, lambda c: _store_tag_cache(c, tout.new_entries))

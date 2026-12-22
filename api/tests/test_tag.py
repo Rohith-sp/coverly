@@ -285,20 +285,23 @@ async def test_prompt_wraps_topics_and_guards_injection() -> None:
 async def test_on_batch_reports_progress_per_batch() -> None:
     """Regression: tagging must heartbeat per batch, or a long rate-limited run looks stale."""
     calls: list[tuple[int, int]] = []
+    spent: list[int] = []
 
-    async def on_batch(done: int, total: int) -> None:
+    async def on_batch(done: int, total: int, tokens: int) -> None:
         calls.append((done, total))
+        spent.append(tokens)
 
     def handler(_r: httpx.Request) -> httpx.Response:
         body: dict[str, list[object]] = {"segments": []}
         return httpx.Response(
-            200, json={"choices": [{"message": {"content": json.dumps(body)}}], "usage": {}}
+            200, json={"choices": [{"message": {"content": json.dumps(body)}}], "usage": {"total_tokens": 7}}
         )
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         segs = [seg(f"v_{i:02d}") for i in range(5)]
         await tag_segments(client, TOPICS, segs, on_batch=on_batch)
     assert calls == [(1, 3), (2, 3), (3, 3)]
+    assert spent == [7, 7, 7]
 
 
 @pytest.mark.anyio
