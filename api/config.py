@@ -99,6 +99,10 @@ class Settings(BaseSettings):
     require_auth: bool = False
     trusted_proxies: str = ""
     transcript_proxy_url: str = ""
+    log_format: Literal["json", "text"] = "text"
+    sentry_dsn: str = ""
+    sentry_environment: str = ""
+    sentry_traces_sample_rate: float = Field(default=0.0, ge=0.0, le=1.0)
 
     @field_validator("supabase_url")
     @classmethod

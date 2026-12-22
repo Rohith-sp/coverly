@@ -24,10 +24,10 @@ import db
 import reminders
 import worker
 from config import get_settings
+from observability import init_observability
 from routes import health, integrations, jobs, plans, results, study
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
-logging.getLogger("httpx").setLevel(logging.WARNING)
+init_observability()
 log = logging.getLogger(__name__)
 MAX_BODY_BYTES = 100_000
 _TOPICS_PATH_RE = re.compile(r"^/plans/[^/]+/topics$")
