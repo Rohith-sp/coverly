@@ -874,6 +874,7 @@ async def _stage_tag(
     lo, hi = pct
     await run.update("tagging", lo, f"Tagging {len(chosen)} segments")
     tags: list[Tag] = []
+    base_tokens = run.tokens
     if not cfg.groq_api_keys:
         notes.append("no GROQ_API_KEY configured, tagging skipped")
     elif chosen:
@@ -899,6 +900,7 @@ async def _stage_tag(
             notes.append("tagging failed")
         else:
             tags = tout.tags
+            run.tokens = max(run.tokens, base_tokens + tout.tokens)  # per-batch adds already in
             if cache is not None:
                 log.info("job_id=%s stage=tag cache_hits=%d", run.job_id, tout.cache_hits)
                 await asyncio.to_thread(_with_conn, lambda c: _store_tag_cache(c, tout.new_entries))
