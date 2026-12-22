@@ -950,6 +950,32 @@ def _build_segments(
     return segments
 
 
+def transcript_warnings(blocked: int, remote_ok: int, remote_timeouts: int) -> list[str]:
+    """One user-facing message per cause. Blocked-by-YouTube and home-worker timeouts usually
+    share a cause (the server IP is blocked and the home worker was offline or slow), so they
+    are merged instead of reported twice."""
+    if blocked and remote_timeouts:
+        return [
+            f"{blocked} transcripts were blocked by YouTube from the server IP and "
+            f"{remote_timeouts} timed out waiting for the home transcript worker"
+            f"{f' ({remote_ok} arrived)' if remote_ok else ''}; coverage is reduced."
+        ]
+    out: list[str] = []
+    if remote_timeouts:
+        out.append(
+            f"{remote_timeouts} transcripts timed out waiting for the home transcript "
+            f"worker ({remote_ok} arrived); coverage is reduced."
+        )
+    elif remote_ok:
+        out.append(f"{remote_ok} transcripts were fetched by the home transcript worker.")
+    if blocked:
+        out.append(
+            f"{blocked} transcripts were blocked by YouTube from the server IP; "
+            "coverage is reduced."
+        )
+    return out
+
+
 async def _pipeline(
     run: _Run, client: httpx.AsyncClient, plan: db.Row, topics: list[Topic], cfg: Settings
 ) -> ResultOut:
@@ -1028,20 +1054,9 @@ async def _pipeline(
             run.remote_ok,
             run.remote_timeouts,
         )
-        if run.remote_timeouts:
-            warning = (
-                f"{run.remote_timeouts} transcripts timed out waiting for the home transcript "
-                f"worker ({run.remote_ok} arrived); coverage is reduced."
-            )
-        else:
-            warning = f"{run.remote_ok} transcripts were fetched by the home transcript worker."
-        result = result.model_copy(update={"warnings": [*result.warnings, warning]})
-    if run.blocked:
-        warning = (
-            f"{len(run.blocked)} transcripts were blocked by YouTube from the server IP; "
-            "coverage is reduced."
-        )
-        log.warning("job_id=%s stage=transcript warning=%s", run.job_id, warning)
+    for warning in transcript_warnings(len(run.blocked), run.remote_ok, run.remote_timeouts):
+        if run.blocked:
+            log.warning("job_id=%s stage=transcript warning=%s", run.job_id, warning)
         result = result.model_copy(update={"warnings": [*result.warnings, warning]})
     return result
 

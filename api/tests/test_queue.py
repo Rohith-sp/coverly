@@ -220,3 +220,14 @@ def test_worker_runs_queued_job_to_failure_gracefully(
     assert asyncio.run(worker.run_pending()) == 1
     row = conn.execute("SELECT status, claimed_by FROM jobs WHERE id=?", (jid,)).fetchone()
     assert row is not None and row["status"] in ("done", "failed") and row["claimed_by"]
+
+
+def test_transcript_warnings_one_message_per_cause() -> None:
+    from jobs import transcript_warnings
+
+    assert transcript_warnings(0, 0, 0) == []
+    both = transcript_warnings(3, 1, 2)
+    assert len(both) == 1 and "blocked by YouTube" in both[0] and "timed out" in both[0]
+    assert len(transcript_warnings(3, 0, 0)) == 1
+    assert len(transcript_warnings(0, 4, 0)) == 1
+    assert len(transcript_warnings(0, 4, 2)) == 1
