@@ -165,6 +165,7 @@ export interface ResultOut {
   progress?: ItemProgress[];
   summary?: ProgressSummary | null;
   calibration?: Calibration | null;
+  warnings?: string[];
 }
 
 export interface SchedulePace {
@@ -285,13 +286,91 @@ export interface HealthOut {
   quota_used_today: number;
 }
 
+export type ApiErrorCode =
+  | "quota_full_today"
+  | "daily_plan_limit"
+  | "too_many_concurrent_runs";
+
+const API_ERROR_CODES: readonly string[] = [
+  "quota_full_today",
+  "daily_plan_limit",
+  "too_many_concurrent_runs",
+];
+
 export class ApiError extends Error {
   status: number;
-  constructor(status: number, message: string) {
+  code?: ApiErrorCode;
+  retryAfterS?: number;
+  constructor(
+    status: number,
+    message: string,
+    extra?: { code?: ApiErrorCode; retryAfterS?: number },
+  ) {
     super(message);
     this.name = "ApiError";
     this.status = status;
+    this.code = extra?.code;
+    this.retryAfterS = extra?.retryAfterS;
   }
+}
+
+/** Sign-in URL that returns the user to `next` afterwards. */
+export function loginHref(next?: string): string {
+  const path =
+    next ??
+    (typeof window === "undefined"
+      ? "/new"
+      : `${window.location.pathname}${window.location.search}`);
+  return `/login?next=${encodeURIComponent(path)}`;
+}
+
+function formatWait(seconds: number | undefined): string {
+  if (seconds === undefined || !Number.isFinite(seconds) || seconds <= 0) {
+    return "later";
+  }
+  if (seconds < 90) return "in a minute";
+  const minutes = Math.round(seconds / 60);
+  if (minutes < 90) return `in ~${minutes} min`;
+  return `in ~${Math.round(seconds / 3600)} h`;
+}
+
+function friendlyMessage(
+  code: ApiErrorCode,
+  retryAfterS: number | undefined,
+  fallback: string,
+): string {
+  switch (code) {
+    case "quota_full_today":
+      return `Today's free search quota is used up. Try again ${formatWait(retryAfterS)}.`;
+    case "daily_plan_limit":
+      return "You've used your 3 free plans today. Try again tomorrow.";
+    case "too_many_concurrent_runs":
+      return "You already have a plan running. Wait for it to finish first.";
+    default:
+      return fallback;
+  }
+}
+
+function parseStructuredDetail(
+  detail: unknown,
+  retryHeader: string | null,
+): { message: string; code?: ApiErrorCode; retryAfterS?: number } | null {
+  if (!detail || typeof detail !== "object" || Array.isArray(detail)) return null;
+  const d = detail as { code?: unknown; message?: unknown; retry_after_s?: unknown };
+  const msg = typeof d.message === "string" ? d.message : "";
+  const headerNum = retryHeader !== null ? Number(retryHeader) : NaN;
+  const retryAfterS =
+    typeof d.retry_after_s === "number"
+      ? d.retry_after_s
+      : Number.isFinite(headerNum)
+        ? headerNum
+        : undefined;
+  if (typeof d.code === "string" && API_ERROR_CODES.includes(d.code)) {
+    const code = d.code as ApiErrorCode;
+    return { message: friendlyMessage(code, retryAfterS, msg), code, retryAfterS };
+  }
+  if (msg) return { message: msg, retryAfterS };
+  return null;
 }
 
 const DEFAULT_TIMEOUT_MS = 15_000;
@@ -418,6 +497,13 @@ async function request<T>(
       detail = parsed?.detail;
     } catch {
       detail = undefined;
+    }
+    const structured = parseStructuredDetail(detail, res.headers.get("Retry-After"));
+    if (structured) {
+      throw new ApiError(res.status, structured.message, {
+        code: structured.code,
+        retryAfterS: structured.retryAfterS,
+      });
     }
     throw new ApiError(
       res.status,

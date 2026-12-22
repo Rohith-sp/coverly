@@ -6,6 +6,7 @@ import { useRouter } from "next/navigation";
 import {
   ApiError,
   createPlan,
+  loginHref,
   MAX_INPUT_CHARS,
   MAX_TOPICS,
   type Language,
@@ -306,7 +307,7 @@ export function NewPlanForm() {
       {error && (
         <ErrorBox message={error}>
           {needsAuth && (
-            <Link href="/login" className={btn2Cls}>
+            <Link href={loginHref("/new")} className={btn2Cls}>
               Sign in
             </Link>
           )}

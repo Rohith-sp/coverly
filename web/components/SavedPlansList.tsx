@@ -1,6 +1,7 @@
 import Link from "next/link";
 import {
   ApiError,
+  loginHref,
   listPlans,
   type Language,
   type Level,
@@ -94,7 +95,7 @@ export async function SavedPlansList({
           message={err instanceof Error ? err.message : "Failed to load saved plans."}
         >
           {isUnauthorized ? (
-            <Link href="/login" className={btn2Cls}>
+            <Link href={loginHref("/plans")} className={btn2Cls}>
               Sign in again
             </Link>
           ) : (
