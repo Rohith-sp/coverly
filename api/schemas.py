@@ -432,6 +432,7 @@ class Transcript(_Strict):
     language: str | None
     source: TranscriptSource
     lines: list[TranscriptLine]
+    blocked: bool = False  # YouTube refused the server IP (not "no transcript exists")
 
 
 class Segment(_Strict):

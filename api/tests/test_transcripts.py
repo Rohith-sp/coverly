@@ -5,7 +5,12 @@ from types import SimpleNamespace
 import pytest
 import requests
 from requests.adapters import HTTPAdapter
-from youtube_transcript_api._errors import NoTranscriptFound, TranscriptsDisabled
+from youtube_transcript_api._errors import (
+    IpBlocked,
+    NoTranscriptFound,
+    RequestBlocked,
+    TranscriptsDisabled,
+)
 
 from pipeline import transcripts
 from pipeline.transcripts import fetch_transcript, languages_for, parse_chapters
@@ -89,11 +94,16 @@ class _FakeApi:
     auto = False
     disabled = False
     last_http_client: object = None
+    last_proxy_config: object = None
+    raises: Exception | None = None
 
-    def __init__(self, http_client: object = None) -> None:
+    def __init__(self, proxy_config: object = None, http_client: object = None) -> None:
         type(self).last_http_client = http_client
+        type(self).last_proxy_config = proxy_config
 
     def list(self, video_id: str) -> "_FakeApi":
+        if self.raises is not None:
+            raise self.raises
         if self.disabled:
             raise TranscriptsDisabled(video_id)
         return self
@@ -109,7 +119,7 @@ class _FakeApi:
         return _Found(True)
 
 
-def _patch(monkeypatch: pytest.MonkeyPatch, **flags: bool) -> type[_FakeApi]:
+def _patch(monkeypatch: pytest.MonkeyPatch, **flags: object) -> type[_FakeApi]:
     api = type("Api", (_FakeApi,), flags)
     monkeypatch.setattr(transcripts, "YouTubeTranscriptApi", api)
     return api
@@ -240,3 +250,41 @@ def test_timeout_adapter_applies_default_timeout(monkeypatch: pytest.MonkeyPatch
     adapter.send(req)
     adapter.send(req, timeout=1.5)
     assert seen_timeouts == [transcripts.REQUEST_TIMEOUT, 1.5]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("exc_cls", [RequestBlocked, IpBlocked])
+async def test_blocked_flagged_and_counted(
+    monkeypatch: pytest.MonkeyPatch, exc_cls: type[RequestBlocked]
+) -> None:
+    _patch(monkeypatch, raises=exc_cls(VID))
+    before = transcripts.blocked_count()
+    t = await fetch_transcript(VID, ["en"], asyncio.Semaphore(1))
+    assert t.source == "none" and t.blocked is True
+    assert transcripts.blocked_count() == before + 1
+
+
+@pytest.mark.anyio
+async def test_disabled_is_not_blocked(monkeypatch: pytest.MonkeyPatch) -> None:
+    _patch(monkeypatch, disabled=True)
+    before = transcripts.blocked_count()
+    t = await fetch_transcript(VID, ["en"], asyncio.Semaphore(1))
+    assert t.source == "none" and t.blocked is False
+    assert transcripts.blocked_count() == before
+
+
+@pytest.mark.anyio
+async def test_proxy_url_passed_to_library(monkeypatch: pytest.MonkeyPatch) -> None:
+    from config import get_settings
+
+    monkeypatch.setenv("TRANSCRIPT_PROXY_URL", "http://user:pw@proxy.example:8080")
+    get_settings.cache_clear()
+    api = _patch(monkeypatch, manual=True)
+    await fetch_transcript(VID, ["en"], asyncio.Semaphore(1))
+    cfg = api.last_proxy_config
+    assert cfg is not None
+    assert cfg.to_requests_dict()["https"] == "http://user:pw@proxy.example:8080"  # type: ignore[attr-defined]
+    monkeypatch.setenv("TRANSCRIPT_PROXY_URL", "")
+    get_settings.cache_clear()
+    await fetch_transcript(VID, ["en"], asyncio.Semaphore(1))
+    assert api.last_proxy_config is None

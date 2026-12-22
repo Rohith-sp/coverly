@@ -14,8 +14,14 @@ from concurrent.futures import ThreadPoolExecutor
 import requests
 from requests.adapters import HTTPAdapter
 from youtube_transcript_api import YouTubeTranscriptApi
-from youtube_transcript_api._errors import CouldNotRetrieveTranscript, NoTranscriptFound
+from youtube_transcript_api._errors import (
+    CouldNotRetrieveTranscript,
+    NoTranscriptFound,
+    RequestBlocked,
+)
+from youtube_transcript_api.proxies import GenericProxyConfig
 
+from config import get_settings
 from schemas import Language, Transcript, TranscriptLine
 
 log = logging.getLogger(__name__)
@@ -33,6 +39,8 @@ _CHAPTER = re.compile(
     r"^\s*(?:[-*•]\s*)?\(?((?:\d{1,2}:)?\d{1,2}:\d{2})\)?\s*[-\u2013\u2014:|]?\s*(\S.*?)\s*$"
 )
 _thread_local = threading.local()
+_blocked_lock = threading.Lock()
+_blocked_count = 0
 _EXECUTOR = ThreadPoolExecutor(max_workers=EXECUTOR_WORKERS, thread_name_prefix="transcript")
 
 
@@ -79,22 +87,41 @@ def languages_for(language: Language) -> list[str]:
     return ["en", "hi"] if language == "both" else [language]
 
 
-def _empty(video_id: str) -> Transcript:
-    return Transcript(video_id=video_id, language=None, source="none", lines=[])
+def _empty(video_id: str, blocked: bool = False) -> Transcript:
+    return Transcript(video_id=video_id, language=None, source="none", lines=[], blocked=blocked)
+
+
+def blocked_count() -> int:
+    """Process-wide count of fetches refused by YouTube (RequestBlocked / IpBlocked)."""
+    with _blocked_lock:
+        return _blocked_count
+
+
+def _proxy_config() -> GenericProxyConfig | None:
+    url = get_settings().transcript_proxy_url.strip()
+    return GenericProxyConfig(http_url=url, https_url=url) if url else None
 
 
 def _fetch_sync(video_id: str, languages: list[str]) -> Transcript:
     if not _VIDEO_ID.match(video_id):
         return _empty(video_id)
     try:
-        listing = YouTubeTranscriptApi(http_client=_get_session()).list(video_id)
+        listing = YouTubeTranscriptApi(
+            proxy_config=_proxy_config(), http_client=_get_session()
+        ).list(video_id)
         try:
             found = listing.find_manually_created_transcript(languages)
         except NoTranscriptFound:
             found = listing.find_generated_transcript(languages)
         fetched = found.fetch()
+    except RequestBlocked as exc:  # includes IpBlocked: server IP refused, not "no transcript"
+        global _blocked_count
+        with _blocked_lock:
+            _blocked_count += 1
+        log.warning("stage=transcript video_id=%s blocked: %s", video_id, type(exc).__name__)
+        return _empty(video_id, blocked=True)
     except CouldNotRetrieveTranscript as exc:
-        # Covers NoTranscriptFound, TranscriptsDisabled, VideoUnavailable, RequestBlocked, ...
+        # Covers NoTranscriptFound, TranscriptsDisabled, VideoUnavailable, ...
         log.info("stage=transcript video_id=%s none: %s", video_id, type(exc).__name__)
         return _empty(video_id)
     except requests.RequestException as exc:
@@ -115,7 +142,10 @@ def _fetch_sync(video_id: str, languages: list[str]) -> Transcript:
 async def fetch_transcript(
     video_id: str, languages: list[str], sem: asyncio.Semaphore
 ) -> Transcript:
-    """Never raises for missing/blocked/slow transcripts; returns `source="none"` instead."""
+    """Never raises for missing/blocked/slow transcripts; returns `source="none"` instead.
+
+    `blocked=True` marks YouTube refusing the server IP so callers can report it.
+    """
     if not _VIDEO_ID.match(video_id):
         return _empty(video_id)
     async with sem:

@@ -22,8 +22,13 @@ export function Footer() {
               </Link>
             </li>
             <li>
-              <Link href="/about#privacy" className={linkCls}>
-                Privacy note
+              <Link href="/privacy" className={linkCls}>
+                Privacy
+              </Link>
+            </li>
+            <li>
+              <Link href="/terms" className={linkCls}>
+                Terms
               </Link>
             </li>
             <li>

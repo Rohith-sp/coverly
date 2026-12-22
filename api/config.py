@@ -1,7 +1,9 @@
 """Typed settings loaded from `api/.env` (see docs/CLAUDE.md §4)."""
 
+import ipaddress
 from functools import lru_cache
 from pathlib import Path
+from typing import Literal
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 from pydantic import Field, field_validator
@@ -48,6 +50,10 @@ class Settings(BaseSettings):
     vapid_private_key: str = ""
     vapid_subject: str = ""
     background_loop: bool = True
+    env: Literal["development", "production"] = "development"
+    require_auth: bool = False
+    trusted_proxies: str = ""
+    transcript_proxy_url: str = ""
 
     @field_validator("supabase_url")
     @classmethod
@@ -57,10 +63,55 @@ class Settings(BaseSettings):
             raise ValueError("SUPABASE_URL must start with https:// or http://")
         return cleaned
 
+    @field_validator("trusted_proxies")
+    @classmethod
+    def _validate_trusted_proxies(cls, v: str) -> str:
+        for part in v.split(","):
+            if part.strip():
+                ipaddress.ip_network(part.strip(), strict=False)
+        return v
+
+    @property
+    def is_production(self) -> bool:
+        return self.env == "production"
+
+    @property
+    def auth_required(self) -> bool:
+        """True when protected routes must reject anonymous callers."""
+        return self.require_auth or self.is_production
+
     @property
     def auth_enabled(self) -> bool:
         """True when Supabase Auth JWT verification is configured."""
         return bool(self.supabase_url.strip() or self.supabase_jwt_secret.strip())
+
+    @property
+    def docs_enabled(self) -> bool:
+        return self.enable_docs and not self.is_production
+
+    @property
+    def trusted_proxy_networks(
+        self,
+    ) -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
+        return [
+            ipaddress.ip_network(p.strip(), strict=False)
+            for p in self.trusted_proxies.split(",")
+            if p.strip()
+        ]
+
+    def startup_problems(self) -> list[str]:
+        """Config errors that must stop the API from starting (empty when fine)."""
+        problems: list[str] = []
+        if self.auth_required and not self.auth_enabled:
+            problems.append("REQUIRE_AUTH needs SUPABASE_URL or SUPABASE_JWT_SECRET")
+        if self.is_production:
+            hosts = [h.strip() for h in self.allowed_hosts.split(",") if h.strip()]
+            if not hosts or "*" in hosts:
+                problems.append("ENV=production needs explicit ALLOWED_HOSTS (no '*')")
+            origins = self.cors_origins
+            if not origins or "*" in origins or all("localhost" in o for o in origins):
+                problems.append("ENV=production needs explicit CORS_ORIGIN (no '*', not localhost)")
+        return problems
 
     @property
     def google_configured(self) -> bool:

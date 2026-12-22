@@ -113,9 +113,14 @@ def _is_email_verified(payload: dict[str, object]) -> bool:
 
 
 async def get_current_user(request: Request) -> AuthUser | None:
-    """Verify the Bearer JWT when auth is enabled; return None in single-user mode."""
+    """Verify the Bearer JWT when auth is enabled; None only in local single-user mode.
+
+    When `REQUIRE_AUTH` (or production) is on, never returns None: missing auth is a 401.
+    """
     cfg = get_settings()
     if not cfg.auth_enabled:
+        if cfg.auth_required:
+            raise HTTPException(401, "Authentication required")
         return None
 
     token = _extract_bearer_token(request)
@@ -155,7 +160,9 @@ async def get_current_user(request: Request) -> AuthUser | None:
     if cfg.require_verified_email and not email_verified:
         raise HTTPException(403, "Email not verified. Please verify your email first.")
 
-    return AuthUser(user_id=sub.strip(), email=email, email_verified=email_verified)
+    user = AuthUser(user_id=sub.strip(), email=email, email_verified=email_verified)
+    request.state.user_id = user.user_id
+    return user
 
 
 CurrentUser = Annotated[AuthUser | None, Depends(get_current_user)]
