@@ -25,6 +25,13 @@
     - `python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"` -> `TOKEN_ENCRYPTION_KEY`
     - `npx web-push generate-vapid-keys` -> `VAPID_PUBLIC_KEY` / `VAPID_PRIVATE_KEY` (base64url raw keys; public key also as `NEXT_PUBLIC_VAPID_PUBLIC_KEY`)
   - Google Cloud OAuth client: authorized redirect URI `http://localhost:8000/integrations/google/callback` (= `GOOGLE_REDIRECT_URI`); scopes `calendar.app.created` + `calendar.freebusy` (`calendar.events` cannot create the "Coverly study" calendar).
+- Production P0 (`docs/PRODUCTION_PLAN.md`, deploy steps in `docs/DEPLOY.md`):
+  - LLM router (`llm.py`): `LLM_PROVIDERS` chain (groq, gemini, openrouter; per-tier order), fallthrough on 429/5xx/missing model, 401/403 key drop, retry without `response_format` on 400. Legacy Groq env still works.
+  - Queue (`worker.py`, `jobs.py`): DB claim (`SKIP LOCKED` on Postgres), heartbeat, stale requeue (3 attempts), `RUN_MODE=inline|api`; global one-job lock removed; leader lock for reminders. Per-user limits `MAX_PLANS_PER_DAY`, `MAX_CONCURRENT_RUNS_PER_USER`; YouTube quota reserved at enqueue (429 codes `quota_full_today`, `daily_plan_limit`, `too_many_concurrent_runs`).
+  - Identity (`identity.py`): proxy-aware client IP (`TRUSTED_PROXIES`), key `user:<id>`/`ip:<addr>` for rate limits and quotas. `ENV=production` forces auth, disables docs, rejects `*` hosts/CORS.
+  - Transcripts: `RequestBlocked` flagged (`Transcript.blocked`), not cached, reported in `ResultOut.warnings`; optional `TRANSCRIPT_PROXY_URL`.
+  - Ops: `schema_version` + `db.MIGRATIONS`, Sentry (`SENTRY_DSN`, sentry-sdk 2.78), `LOG_FORMAT=json`, `/health/ready`, `deploy/` compose (api + worker + Caddy) for Oracle A1, GitHub Actions CI, `/privacy` + `/terms` pages, web shows limit codes, login redirect on 401, result warnings.
+  - Not verified: Postgres paths (SKIP LOCKED, migrations, leader lock), live Gemini/OpenRouter, ARM64 build, CI on GitHub, live deploy. Follow-ups: web Sentry, legal contact (`TODO-contact`), P1 items.
 
 ## In progress
 - Nothing; v0 + Supabase Postgres + Supabase Auth complete pending `SUPABASE_URL` / `NEXT_PUBLIC_SUPABASE_URL` / `NEXT_PUBLIC_SUPABASE_ANON_KEY` in `.env` files and a live run.

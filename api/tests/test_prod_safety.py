@@ -6,7 +6,7 @@ import pytest
 from fastapi.testclient import TestClient
 from starlette.requests import Request
 
-import main
+import identity
 from config import Settings, get_settings
 
 _SECRET = "s" * 40
@@ -26,28 +26,28 @@ def trusted(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
 
 
 def test_xff_ignored_without_trusted_proxy() -> None:
-    assert main.client_key(_req("203.0.113.9", "1.2.3.4")) == "ip:203.0.113.9"
+    assert identity.client_key(_req("203.0.113.9", "1.2.3.4")) == "ip:203.0.113.9"
 
 
 def test_xff_ignored_when_peer_untrusted(trusted: None) -> None:
-    assert main.client_key(_req("203.0.113.9", "1.2.3.4")) == "ip:203.0.113.9"
+    assert identity.client_key(_req("203.0.113.9", "1.2.3.4")) == "ip:203.0.113.9"
 
 
 def test_xff_rightmost_untrusted_hop(trusted: None) -> None:
     # attacker prepends 9.9.9.9; real client 198.51.100.7 seen by the proxy chain
-    assert main.client_key(_req("10.0.0.5", "9.9.9.9, 198.51.100.7, 10.0.0.2")) == (
+    assert identity.client_key(_req("10.0.0.5", "9.9.9.9, 198.51.100.7, 10.0.0.2")) == (
         "ip:198.51.100.7"
     )
 
 
 def test_xff_malformed_falls_back_to_peer(trusted: None) -> None:
-    assert main.client_key(_req("10.0.0.5", "garbage")) == "ip:10.0.0.5"
+    assert identity.client_key(_req("10.0.0.5", "garbage")) == "ip:10.0.0.5"
 
 
 def test_client_key_prefers_user_id(trusted: None) -> None:
     r = _req("10.0.0.5", "198.51.100.7")
     r.state.user_id = "u1"
-    assert main.client_key(r) == "user:u1"
+    assert identity.client_key(r) == "user:u1"
 
 
 def test_invalid_trusted_proxy_rejected() -> None:
@@ -116,4 +116,4 @@ def test_plans_owner_key_uses_proxy_aware_identity(trusted: None) -> None:
     from routes import plans
 
     r = _req("10.0.0.5", "9.9.9.9, 198.51.100.7, 10.0.0.2")
-    assert plans._owner_key(r, None) == main.client_key(r) == "ip:198.51.100.7"
+    assert plans._owner_key(r, None) == identity.client_key(r) == "ip:198.51.100.7"
