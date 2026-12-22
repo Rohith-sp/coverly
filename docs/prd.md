@@ -114,7 +114,7 @@ This is a **weighted set cover** problem, solved with the greedy approximation a
 
 ### F5 — Search
 - For each topic, build **one** query: `"{topic} {module context} tutorial"`, plus `hindi` when language is `hi`.
-- Exactly **one** `search.list` call per topic (100 units): `type=video`, `maxResults=10`, `relevanceLanguage` set from the language setting. No `videoCaption` filter and no retry search; videos without captions are handled by the F6 fallback instead of a second 100-unit call.
+- The curated channel index is searched first. If it yields too little, at most **one** `search.list` call per topic (100 units): `type=video`, `maxResults=25` (`SEARCH_RESULTS_PER_TOPIC`), `relevanceLanguage` set from the language setting. No `videoCaption` filter and no retry search; videos without captions are handled by the F6 fallback instead of a second 100-unit call.
 - Deduplicate video IDs across topics. One video often matches several topics, and that overlap is exactly what set cover exploits.
 
 ### F6 — Metadata and transcripts
