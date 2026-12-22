@@ -9,6 +9,7 @@ from fastapi.testclient import TestClient
 import db
 import jobs
 import llm
+import worker
 from pipeline import parse, search, tag, transcripts
 from schemas import (
     ModuleOut,
@@ -97,6 +98,7 @@ def _plan(client: TestClient, text: str = "2", **kw: object) -> str:
 def _run(client: TestClient, plan_id: str) -> dict[str, object]:
     r = client.post(f"/plans/{plan_id}/run")
     assert r.status_code == 200, r.text
+    assert asyncio.run(worker.run_pending()) == 1
     job: dict[str, object] = client.get(f"/jobs/{r.json()['job_id']}").json()
     return job
 
@@ -267,19 +269,17 @@ def test_other_plans_tags_survive_run(client: TestClient, conn: db.Connection) -
     assert row_after is not None and int(row_after["cnt"]) == before
 
 
-def test_global_run_guard_and_daily_quota(
+def test_daily_quota_reservation_rejects(
     client: TestClient, conn: db.Connection, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     a, b = _plan(client), _plan(client)
-    _job(conn, a, "searching")
-    r = client.post(f"/plans/{b}/run")
-    assert r.status_code == 429 and "Another plan" in r.text
-    conn.execute("DELETE FROM jobs")
     conn.execute(
         "INSERT INTO jobs (id, plan_id, status, quota_units) VALUES ('old', ?, 'done', 9900)", (a,)
     )
     conn.commit()
-    assert client.post(f"/plans/{b}/run").status_code == 429  # 9900 + 2*100 > 10000
+    r = client.post(f"/plans/{b}/run")  # 9900 + reservation for 2 topics > 10000
+    assert r.status_code == 429 and r.json()["detail"]["code"] == "quota_full_today"
+    assert int(r.headers["Retry-After"]) > 0
     monkeypatch.setenv("DAILY_QUOTA_LIMIT", "20000")
     from config import get_settings
 

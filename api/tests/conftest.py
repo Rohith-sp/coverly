@@ -14,6 +14,7 @@ from config import get_settings
 def _reset_limits(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     monkeypatch.setenv("SUPABASE_URL", "")
     monkeypatch.setenv("SUPABASE_JWT_SECRET", "")
+    monkeypatch.setenv("RUN_MODE", "api")  # tests drain the queue explicitly via worker.run_pending
     get_settings.cache_clear()
     auth.reset_jwks_cache()
     main_mod = sys.modules.get("main")

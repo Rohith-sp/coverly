@@ -9,7 +9,7 @@ import logging
 import sqlite3
 import time
 from collections.abc import Callable
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from typing import cast
 
 import httpx
@@ -42,6 +42,10 @@ HTTP_TIMEOUT = httpx.Timeout(20.0, connect=5.0)
 SEARCH_TTL_DAYS = 7
 STALE_JOB_MINUTES = 30  # a job idle longer than this is treated as dead (process crashed)
 STALE_MESSAGE = "Job interrupted (server restarted?)"
+SEARCH_QUOTA_UNITS = 100  # one search.list per topic
+HEARTBEAT_INTERVAL_S = 15.0
+HEARTBEAT_STALE_S = 120
+MAX_ATTEMPTS = 3
 _TRANSCRIPT_BATCH_SIZE = 25
 _PROGRESS_THROTTLE_S = 1.5
 _PROGRESS_THROTTLE_PCT = 5
@@ -61,31 +65,145 @@ def _with_conn[T](fn: Callable[[db.Connection], T]) -> T:
         conn.close()
 
 
-def has_active_job(conn: db.Connection, plan_id: str | None = None) -> bool:
-    """True if a non-stale unfinished job exists (for one plan, or any plan if None)."""
+def has_active_job(conn: db.Connection, plan_id: str) -> bool:
+    """True if an unfinished job exists for the plan (queued jobs never go stale)."""
     cutoff = db.utc_cutoff(conn, minutes=STALE_JOB_MINUTES)
-    if plan_id is None:
-        row = conn.execute(
-            "SELECT 1 FROM jobs WHERE status NOT IN ('done','failed') AND updated_at >= ?",
-            (cutoff,),
-        ).fetchone()
-    else:
-        row = conn.execute(
-            "SELECT 1 FROM jobs WHERE status NOT IN ('done','failed')"
-            " AND updated_at >= ? AND plan_id = ?",
-            (cutoff, plan_id),
-        ).fetchone()
+    row = conn.execute(
+        "SELECT 1 FROM jobs WHERE status NOT IN ('done','failed')"
+        " AND (status = 'queued' OR heartbeat_at >= ? OR updated_at >= ?)"
+        " AND plan_id = ?",
+        (cutoff, cutoff, plan_id),
+    ).fetchone()
     return row is not None
 
 
-def quota_used_today(conn: db.Connection) -> int:
-    """YouTube quota units spent by today's jobs (UTC)."""
-    today = db.utc_today_start(conn)
+def active_runs_for_owner(conn: db.Connection, owner_key: str) -> int:
+    """Unfinished (queued or running, non-stale) jobs owned by `owner_key`."""
+    cutoff = db.utc_cutoff(conn, minutes=STALE_JOB_MINUTES)
     row = conn.execute(
-        "SELECT COALESCE(SUM(quota_units), 0) AS total FROM jobs WHERE started_at >= ?",
-        (today,),
+        "SELECT COUNT(*) AS n FROM jobs WHERE owner_key = ? AND status NOT IN ('done','failed')"
+        " AND (status = 'queued' OR heartbeat_at >= ? OR updated_at >= ?)",
+        (owner_key, cutoff, cutoff),
+    ).fetchone()
+    return 0 if row is None else int(row["n"])
+
+
+def runs_today_for_owner(conn: db.Connection, owner_key: str) -> int:
+    """Jobs enqueued today (UTC) by `owner_key`."""
+    row = conn.execute(
+        "SELECT COUNT(*) AS n FROM jobs WHERE owner_key = ? AND started_at >= ?",
+        (owner_key, db.utc_today_start(conn)),
+    ).fetchone()
+    return 0 if row is None else int(row["n"])
+
+
+def quota_used_today(conn: db.Connection) -> int:
+    """YouTube units today (UTC): actuals if finished, else max(actual, reserved)."""
+    row = conn.execute(
+        "SELECT COALESCE(SUM(CASE WHEN status IN ('done','failed') THEN quota_units"
+        " WHEN quota_reserved > quota_units THEN quota_reserved ELSE quota_units END), 0) AS total"
+        " FROM jobs WHERE started_at >= ?",
+        (db.utc_today_start(conn),),
     ).fetchone()
     return 0 if row is None else int(row["total"])
+
+
+def quota_reservation(misses: int) -> int:
+    """Units to reserve for a run: one search per uncached topic plus a metadata estimate."""
+    if misses <= 0:
+        return 0
+    per_topic = get_settings().search_results_per_topic
+    return misses * SEARCH_QUOTA_UNITS + -(-misses * per_topic // 50) + 1
+
+
+def seconds_until_utc_midnight() -> int:
+    now = datetime.now(UTC)
+    nxt = (now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+    return max(1, int((nxt - now).total_seconds()))
+
+
+def claim_next(worker_id: str) -> tuple[str, str] | None:
+    """Atomically claim the oldest queued job; returns `(job_id, plan_id)` or None."""
+    conn = db.connect()
+    try:
+        sql = (
+            "UPDATE jobs SET claimed_by=?, heartbeat_at=CURRENT_TIMESTAMP,"
+            " updated_at=CURRENT_TIMESTAMP, attempts=attempts+1, status='searching',"
+            " message='Starting'"
+            " WHERE id = (SELECT id FROM jobs WHERE status='queued' AND claimed_by IS NULL"
+            " ORDER BY started_at, id LIMIT 1{lock}) AND status='queued'"
+            " RETURNING id, plan_id"
+        )
+        if conn.is_postgres:
+            row = conn.execute(sql.format(lock=" FOR UPDATE SKIP LOCKED"), (worker_id,)).fetchone()
+        else:
+            conn.execute("BEGIN IMMEDIATE")  # single writer: nobody else can claim meanwhile
+            row = conn.execute(sql.format(lock=""), (worker_id,)).fetchone()
+        conn.commit()
+        return None if row is None else (str(row["id"]), str(row["plan_id"]))
+    finally:
+        conn.close()
+
+
+def heartbeat(job_id: str, worker_id: str) -> bool:
+    """Refresh the claim; False when the job is no longer claimed by `worker_id`."""
+
+    def _op(conn: db.Connection) -> bool:
+        cur = conn.execute(
+            "UPDATE jobs SET heartbeat_at=CURRENT_TIMESTAMP WHERE id=? AND claimed_by=?"
+            " AND status NOT IN ('done','failed')",
+            (job_id, worker_id),
+        )
+        conn.commit()
+        return cur.rowcount > 0
+
+    return _with_conn(_op)
+
+
+def release_claim(job_id: str, worker_id: str) -> None:
+    """Put a claimed job back in the queue (graceful shutdown)."""
+
+    def _op(conn: db.Connection) -> None:
+        conn.execute(
+            "UPDATE jobs SET status='queued', claimed_by=NULL, heartbeat_at=NULL, progress=0,"
+            " message='Requeued', updated_at=CURRENT_TIMESTAMP"
+            " WHERE id=? AND claimed_by=? AND status NOT IN ('done','failed')",
+            (job_id, worker_id),
+        )
+        conn.commit()
+
+    _with_conn(_op)
+
+
+def requeue_stale(
+    stale_after_s: int = HEARTBEAT_STALE_S, max_attempts: int = MAX_ATTEMPTS
+) -> tuple[int, int]:
+    """Requeue stale-heartbeat claims, fail those out of attempts. Returns (requeued, failed)."""
+
+    def _op(conn: db.Connection) -> tuple[int, int]:
+        cutoff = db.utc_param(conn, datetime.now(UTC) - timedelta(seconds=stale_after_s))
+        where = (  # constant fragment, no user input
+            " WHERE claimed_by IS NOT NULL AND status NOT IN ('queued','done','failed')"
+            " AND heartbeat_at < ?"
+        )
+        failed = conn.execute(
+            "UPDATE jobs SET status='failed', message=?, finished_at=CURRENT_TIMESTAMP,"  # noqa: S608
+            " updated_at=CURRENT_TIMESTAMP, quota_reserved=0, claimed_by=NULL"
+            + where
+            + " AND attempts >= ?",
+            (f"Worker lost after {max_attempts} attempts", cutoff, max_attempts),
+        ).rowcount
+        requeued = conn.execute(
+            "UPDATE jobs SET status='queued', claimed_by=NULL, heartbeat_at=NULL, progress=0,"  # noqa: S608
+            " message='Requeued after worker loss', updated_at=CURRENT_TIMESTAMP"
+            + where
+            + " AND attempts < ?",
+            (cutoff, max_attempts),
+        ).rowcount
+        conn.commit()
+        return requeued, failed
+
+    return _with_conn(_op)
 
 
 def uncached_topic_count(conn: db.Connection, plan_id: str, language: Language) -> int:
@@ -118,7 +236,8 @@ def _mark_job_failed(job_id: str, progress: int, message: str, quota: int, token
     def _op(conn: db.Connection) -> None:
         conn.execute(
             "UPDATE jobs SET status='failed', progress=?, message=?, quota_units=?, llm_tokens=?,"
-            " updated_at=CURRENT_TIMESTAMP, finished_at=CURRENT_TIMESTAMP WHERE id=?",
+            " quota_reserved=0, updated_at=CURRENT_TIMESTAMP, finished_at=CURRENT_TIMESTAMP"
+            " WHERE id=?",
             (progress, message, quota, tokens, job_id),
         )
         conn.commit()
@@ -827,7 +946,7 @@ def _db_load_job_inputs(job_id: str, plan_id: str) -> tuple[db.Row, list[Topic]]
             raise RuntimeError(f"Plan {plan_id} not found")
         topics = _load_topics(conn, plan_id)
         conn.execute(
-            "UPDATE jobs SET status='queued', progress=0, message='Starting',"
+            "UPDATE jobs SET status='searching', progress=0, message='Starting',"
             " updated_at=CURRENT_TIMESTAMP WHERE id=?",
             (job_id,),
         )
@@ -861,7 +980,8 @@ def _db_save_result_and_finish(
         )
         conn.execute(
             "UPDATE jobs SET status='done', progress=100, message=?, quota_units=?, llm_tokens=?,"
-            " updated_at=CURRENT_TIMESTAMP, finished_at=CURRENT_TIMESTAMP WHERE id=?",
+            " quota_reserved=0, updated_at=CURRENT_TIMESTAMP, finished_at=CURRENT_TIMESTAMP"
+            " WHERE id=?",
             (message, quota, tokens, job_id),
         )
         conn.commit()
@@ -874,8 +994,10 @@ async def run_job(
     plan_id: str,
     http_client: httpx.AsyncClient | None = None,
     tasks_set: set[asyncio.Task[None]] | None = None,
+    *,
+    worker_id: str | None = None,
 ) -> None:
-    """Background entry point. Only a bug marks the job `failed`."""
+    """Run one claimed job. Only a bug marks it `failed`; with `worker_id`, cancel requeues."""
     task = asyncio.current_task()
     if tasks_set is not None and task is not None:
         tasks_set.add(cast(asyncio.Task[None], task))
@@ -900,6 +1022,9 @@ async def run_job(
         )
     except asyncio.CancelledError:
         log.warning("job_id=%s cancelled", job_id)
+        if worker_id is not None:
+            await asyncio.shield(asyncio.to_thread(release_claim, job_id, worker_id))
+            raise
         await asyncio.shield(
             asyncio.to_thread(
                 _mark_job_failed,

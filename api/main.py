@@ -20,6 +20,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 import db
 import reminders
+import worker
 from config import get_settings
 from routes import health, integrations, jobs, plans, results, study
 
@@ -252,13 +253,22 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
         timeout=httpx.Timeout(20.0, connect=5.0),
         limits=httpx.Limits(max_connections=40, max_keepalive_connections=20),
     )
-    if get_settings().background_loop:
+    cfg = get_settings()
+    if cfg.background_loop:
         loop_task = asyncio.create_task(reminders.loop(application.state.http))
         tasks.add(loop_task)
         loop_task.add_done_callback(tasks.discard)
+    stop_workers = asyncio.Event()
+    if cfg.run_mode == "inline":
+        for wtask in worker.start_workers(
+            application.state.http, stop_workers, cfg.worker_concurrency
+        ):
+            tasks.add(wtask)
+            wtask.add_done_callback(tasks.discard)
     try:
         yield
     finally:
+        stop_workers.set()
         pending = [t for t in tasks if not t.done()]
         for task in pending:
             task.cancel()
@@ -274,6 +284,7 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
             if still_pending:
                 log.warning("Shutdown timed out waiting for %d tasks", len(still_pending))
         await application.state.http.aclose()
+        reminders.release_leader()
         db.close_pool()
 
 

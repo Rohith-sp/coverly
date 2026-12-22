@@ -47,7 +47,12 @@ CREATE TABLE IF NOT EXISTS jobs (
     llm_tokens INTEGER NOT NULL DEFAULT 0,
     started_at {ts} NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at {ts} NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    finished_at {ts}
+    finished_at {ts},
+    claimed_by TEXT,
+    heartbeat_at {ts},
+    attempts INTEGER NOT NULL DEFAULT 0,
+    quota_reserved INTEGER NOT NULL DEFAULT 0,
+    owner_key TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_jobs_plan ON jobs(plan_id);
 CREATE INDEX IF NOT EXISTS idx_jobs_started ON jobs(started_at);
@@ -222,6 +227,19 @@ CREATE INDEX IF NOT EXISTS idx_push_log_day ON push_log(user_key, local_day);
 """
 
 _PLANS_USER_INDEX = "CREATE INDEX IF NOT EXISTS idx_plans_user ON plans(user_id);"
+# Queue/ownership indexes reference columns added by migration, so they run after it.
+_JOBS_QUEUE_INDEXES = (
+    "CREATE INDEX IF NOT EXISTS idx_jobs_queue ON jobs(status, started_at);\n"
+    "CREATE INDEX IF NOT EXISTS idx_jobs_owner ON jobs(owner_key, started_at);"
+)
+# (column, SQLite type, Postgres type) added to pre-queue `jobs` tables.
+_JOBS_QUEUE_COLUMNS = (
+    ("claimed_by", "TEXT", "TEXT"),
+    ("heartbeat_at", "TIMESTAMP", "TIMESTAMPTZ"),
+    ("attempts", "INTEGER NOT NULL DEFAULT 0", "INTEGER NOT NULL DEFAULT 0"),
+    ("quota_reserved", "INTEGER NOT NULL DEFAULT 0", "INTEGER NOT NULL DEFAULT 0"),
+    ("owner_key", "TEXT", "TEXT"),
+)
 _PG_PARTIAL_INDEX = (
     "CREATE INDEX IF NOT EXISTS idx_jobs_active_started"
     " ON jobs(updated_at) WHERE status NOT IN ('done', 'failed');"
@@ -394,6 +412,11 @@ def init_schema(conn: Connection) -> None:
             " TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP"
         )
         conn.execute(_PG_PARTIAL_INDEX.rstrip(";"))
+        for col, _sq_type, pg_type in _JOBS_QUEUE_COLUMNS:
+            conn.execute(f"ALTER TABLE jobs ADD COLUMN IF NOT EXISTS {col} {pg_type}")
+        for stmt in _JOBS_QUEUE_INDEXES.split(";"):
+            if stmt.strip():
+                conn.execute(stmt.strip())
         conn.commit()
         return
     sq = cast(sqlite3.Connection, conn._raw)
@@ -409,6 +432,12 @@ def init_schema(conn: Connection) -> None:
             "UPDATE jobs SET updated_at = COALESCE(started_at, CURRENT_TIMESTAMP)"
             " WHERE updated_at IS NULL"
         )
+    for col, sq_type, _pg_type in _JOBS_QUEUE_COLUMNS:
+        if col not in cols:
+            conn.execute(f"ALTER TABLE jobs ADD COLUMN {col} {sq_type}")
+    for stmt in _JOBS_QUEUE_INDEXES.split(";"):
+        if stmt.strip():
+            conn.execute(stmt.strip())
     conn.commit()
 
 
