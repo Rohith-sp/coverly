@@ -258,6 +258,29 @@ MIGRATIONS: list[tuple[int, tuple[str, ...], tuple[str, ...]]] = [
         ("ALTER TABLE results ADD COLUMN warnings_json TEXT",),
         ("ALTER TABLE results ADD COLUMN IF NOT EXISTS warnings_json TEXT",),
     ),
+    (
+        4,
+        (
+            "CREATE TABLE IF NOT EXISTS channel_index (channel_id TEXT PRIMARY KEY,"
+            " handle TEXT NOT NULL UNIQUE, language TEXT NOT NULL,"
+            " uploads_playlist_id TEXT NOT NULL,"
+            " refreshed_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)",
+            "CREATE TABLE IF NOT EXISTS indexed_videos (video_id TEXT PRIMARY KEY,"
+            " channel_id TEXT NOT NULL, language TEXT NOT NULL,"
+            " refreshed_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)",
+            "CREATE INDEX IF NOT EXISTS idx_indexed_videos_lang ON indexed_videos(language)",
+        ),
+        (
+            "CREATE TABLE IF NOT EXISTS channel_index (channel_id TEXT PRIMARY KEY,"
+            " handle TEXT NOT NULL UNIQUE, language TEXT NOT NULL,"
+            " uploads_playlist_id TEXT NOT NULL,"
+            " refreshed_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP)",
+            "CREATE TABLE IF NOT EXISTS indexed_videos (video_id TEXT PRIMARY KEY,"
+            " channel_id TEXT NOT NULL, language TEXT NOT NULL,"
+            " refreshed_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP)",
+            "CREATE INDEX IF NOT EXISTS idx_indexed_videos_lang ON indexed_videos(language)",
+        ),
+    ),
 ]
 _SCHEMA_VERSION_DDL = (
     "CREATE TABLE IF NOT EXISTS schema_version ("

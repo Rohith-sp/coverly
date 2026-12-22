@@ -117,7 +117,7 @@ Model names come from env only. Never hardcode a model string in code.
 4. **All LLM output is schema-validated** with Pydantic. On failure: retry once, then skip that batch and log it. One bad batch never fails the whole job.
 5. **Partial results over failure.** Missing transcripts, quota errors, or LLM failures reduce coverage and are reported in `uncovered`; the job still finishes.
 6. **YouTube quota is scarce** (search ≈ 100 units, videos.list ≈ 1 unit, default ≈ 10,000/day; verify in the Cloud console):
-   - exactly one `search.list` per topic (no caption filter, no retry search), max 40 topics per plan
+   - local curated-channel index first (`pipeline/channels.py`, BM25; `playlistItems.list` = 1 unit/50 videos, refreshed via `python -m pipeline.channels refresh`); only topics with fewer than `CHANNEL_INDEX_MIN_HITS` local hits fall back to at most one `search.list` (no caption filter, no retry search); max 40 topics per plan
    - `videos.list` always batched by 50
    - cache search results by `(query, language)` for 7 days; cache metadata and transcripts permanently
    - log quota units used per job
@@ -136,7 +136,7 @@ Model names come from env only. Never hardcode a model string in code.
 - Greedy: pick max `new_covered / cost` among candidates that still fit the budget; stop when everything is covered or nothing that fits gains anything. Budget-blocked topics are reported as `over budget`
 - Then: prune redundant picks → extend each pick with adjacent same-video segments (topic-tagged neighbour first, else the next one) to `MIN_TOPIC_MINUTES` (default 10) or the whole video, within budget → merge adjacent ranges of the same video → order by earliest syllabus position
 - One extra tagging pass for topics still uncovered (next-ranked `TAG_VIDEOS_PER_TOPIC` videos), then a last-resort title/description match (depth 1, confidence 0.5, reason "matched by title; not verified from transcript") for topics with no confident tag
-- Search: `SEARCH_RESULTS_PER_TOPIC=25`; candidates under 120 s, live/upcoming, or below `MIN_VIDEO_VIEWS` (1000) are dropped unless that empties the topic (then its best 3 stay)
+- Search: local channel index first (`CHANNEL_INDEX_ENABLED`, min `CHANNEL_INDEX_MIN_HITS`=5 videos with BM25 >= `CHANNEL_INDEX_MIN_SCORE`), else one `search.list`; `SEARCH_RESULTS_PER_TOPIC=25`; candidates under 120 s, live/upcoming, or below `MIN_VIDEO_VIEWS` (1000) are dropped unless that empties the topic (then its best 3 stay)
 
 If any of these change, update this section and `docs/prd.md` §9 together.
 
