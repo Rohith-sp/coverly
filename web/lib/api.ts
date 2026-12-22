@@ -301,16 +301,19 @@ export class ApiError extends Error {
   status: number;
   code?: ApiErrorCode;
   retryAfterS?: number;
+  /** Plan already running (only on too_many_concurrent_runs). */
+  planId?: string;
   constructor(
     status: number,
     message: string,
-    extra?: { code?: ApiErrorCode; retryAfterS?: number },
+    extra?: { code?: ApiErrorCode; retryAfterS?: number; planId?: string },
   ) {
     super(message);
     this.name = "ApiError";
     this.status = status;
     this.code = extra?.code;
     this.retryAfterS = extra?.retryAfterS;
+    this.planId = extra?.planId;
   }
 }
 
@@ -354,9 +357,9 @@ function friendlyMessage(
 function parseStructuredDetail(
   detail: unknown,
   retryHeader: string | null,
-): { message: string; code?: ApiErrorCode; retryAfterS?: number } | null {
+): { message: string; code?: ApiErrorCode; retryAfterS?: number; planId?: string } | null {
   if (!detail || typeof detail !== "object" || Array.isArray(detail)) return null;
-  const d = detail as { code?: unknown; message?: unknown; retry_after_s?: unknown };
+  const d = detail as { code?: unknown; message?: unknown; retry_after_s?: unknown; plan_id?: unknown };
   const msg = typeof d.message === "string" ? d.message : "";
   const headerNum = retryHeader !== null ? Number(retryHeader) : NaN;
   const retryAfterS =
@@ -367,7 +370,8 @@ function parseStructuredDetail(
         : undefined;
   if (typeof d.code === "string" && API_ERROR_CODES.includes(d.code)) {
     const code = d.code as ApiErrorCode;
-    return { message: friendlyMessage(code, retryAfterS, msg), code, retryAfterS };
+    const planId = typeof d.plan_id === "string" ? d.plan_id : undefined;
+    return { message: friendlyMessage(code, retryAfterS, msg), code, retryAfterS, planId };
   }
   if (msg) return { message: msg, retryAfterS };
   return null;
@@ -503,6 +507,7 @@ async function request<T>(
       throw new ApiError(res.status, structured.message, {
         code: structured.code,
         retryAfterS: structured.retryAfterS,
+        planId: structured.planId,
       });
     }
     throw new ApiError(

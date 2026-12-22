@@ -246,10 +246,19 @@ def _owner_key(request: Request, user: AuthUser | None) -> str:
     return client_key(request)
 
 
-def _limit_error(code: str, message: str, retry_after_s: int) -> HTTPException:
+def _limit_error(
+    code: str, message: str, retry_after_s: int, plan_id: str | None = None
+) -> HTTPException:
+    detail: dict[str, object] = {
+        "code": code,
+        "message": message,
+        "retry_after_s": retry_after_s,
+    }
+    if plan_id is not None:
+        detail["plan_id"] = plan_id
     return HTTPException(
         429,
-        detail={"code": code, "message": message, "retry_after_s": retry_after_s},
+        detail=detail,
         headers={"Retry-After": str(retry_after_s)},
     )
 
@@ -271,7 +280,10 @@ def run_plan(
     midnight = jobs.seconds_until_utc_midnight()
     if jobs.active_runs_for_owner(conn, owner) >= cfg.max_concurrent_runs_per_user:
         raise _limit_error(
-            "too_many_concurrent_runs", "Finish your current run before starting another", 30
+            "too_many_concurrent_runs",
+            "Finish your current run before starting another",
+            30,
+            jobs.active_plan_for_owner(conn, owner),
         )
     if jobs.runs_today_for_owner(conn, owner) >= cfg.max_plans_per_day:
         raise _limit_error(

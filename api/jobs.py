@@ -88,6 +88,18 @@ def active_runs_for_owner(conn: db.Connection, owner_key: str) -> int:
     return 0 if row is None else int(row["n"])
 
 
+def active_plan_for_owner(conn: db.Connection, owner_key: str) -> str | None:
+    """Plan id of the owner's most recent unfinished job (same filter as active_runs_for_owner)."""
+    cutoff = db.utc_cutoff(conn, minutes=STALE_JOB_MINUTES)
+    row = conn.execute(
+        "SELECT plan_id FROM jobs WHERE owner_key = ? AND status NOT IN ('done','failed')"
+        " AND (status = 'queued' OR heartbeat_at >= ? OR updated_at >= ?)"
+        " ORDER BY started_at DESC LIMIT 1",
+        (owner_key, cutoff, cutoff),
+    ).fetchone()
+    return None if row is None else str(row["plan_id"])
+
+
 def runs_today_for_owner(conn: db.Connection, owner_key: str) -> int:
     """Jobs enqueued today (UTC) by `owner_key`."""
     row = conn.execute(

@@ -294,7 +294,11 @@ async def test_on_batch_reports_progress_per_batch() -> None:
     def handler(_r: httpx.Request) -> httpx.Response:
         body: dict[str, list[object]] = {"segments": []}
         return httpx.Response(
-            200, json={"choices": [{"message": {"content": json.dumps(body)}}], "usage": {"total_tokens": 7}}
+            200,
+            json={
+                "choices": [{"message": {"content": json.dumps(body)}}],
+                "usage": {"total_tokens": 7},
+            },
         )
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:

@@ -148,6 +148,7 @@ def test_per_user_concurrent_and_daily_limits(
     r = client.post(f"/plans/{other}/run")
     assert r.status_code == 429
     assert r.json()["detail"]["code"] == "too_many_concurrent_runs"
+    assert r.json()["detail"]["plan_id"] == pid
     assert int(r.headers["Retry-After"]) > 0
     conn.execute("UPDATE jobs SET status='done'")
     conn.commit()
