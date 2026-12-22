@@ -309,6 +309,19 @@ MIGRATIONS: list[tuple[int, tuple[str, ...], tuple[str, ...]]] = [
         (_TRANSCRIPT_TASKS_DDL.format(ts="TIMESTAMP"),),
         (_TRANSCRIPT_TASKS_DDL.format(ts="TIMESTAMPTZ"),),
     ),
+    (
+        6,  # calibration snapshot per Done, so undoing a Done can revert its EMA step
+        (
+            "ALTER TABLE item_progress ADD COLUMN cal_prev_ratio REAL",
+            "ALTER TABLE item_progress ADD COLUMN cal_prev_samples INTEGER",
+            "ALTER TABLE item_progress ADD COLUMN cal_after_ratio REAL",
+        ),
+        (
+            "ALTER TABLE item_progress ADD COLUMN IF NOT EXISTS cal_prev_ratio REAL",
+            "ALTER TABLE item_progress ADD COLUMN IF NOT EXISTS cal_prev_samples INTEGER",
+            "ALTER TABLE item_progress ADD COLUMN IF NOT EXISTS cal_after_ratio REAL",
+        ),
+    ),
 ]
 _SCHEMA_VERSION_DDL = (
     "CREATE TABLE IF NOT EXISTS schema_version ("
@@ -525,7 +538,12 @@ def _apply_migrations(conn: Connection) -> None:
         if version in applied or version <= BASELINE_VERSION:
             continue
         for stmt in pg_sql if conn.is_postgres else sqlite_sql:
-            conn.execute(stmt)
+            try:
+                conn.execute(stmt)
+            except sqlite3.OperationalError as exc:
+                # SQLite has no ADD COLUMN IF NOT EXISTS; a column from a re-run is fine.
+                if "duplicate column name" not in str(exc):
+                    raise
         conn.execute("INSERT INTO schema_version (version) VALUES (?)", (version,))
 
 
