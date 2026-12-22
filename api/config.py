@@ -69,6 +69,10 @@ class Settings(BaseSettings):
     daily_quota_limit: int = Field(default=10000, ge=0)
     search_results_per_topic: int = Field(default=25, ge=1, le=50)
     min_video_views: int = Field(default=1000, ge=0)
+    channel_index_enabled: bool = True
+    channel_index_max_pages: int = Field(default=20, ge=1, le=200)
+    channel_index_min_hits: int = Field(default=5, ge=1, le=50)
+    channel_index_min_score: float = Field(default=3.0, ge=0)
     min_topic_minutes: float = Field(default=10.0, ge=0, le=120)
     segment_window_seconds: int = Field(default=240, ge=30, le=3600)
     segment_text_max_chars: int = Field(default=1500, ge=20, le=10000)

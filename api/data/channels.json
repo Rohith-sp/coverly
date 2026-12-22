@@ -1,0 +1,369 @@
+{
+ "_note": "Handles unverified; needs human review. Unresolved handles are skipped at refresh.",
+ "en": [
+  {
+   "handle": "@freecodecamp",
+   "tags": [
+    "cs",
+    "programming"
+   ]
+  },
+  {
+   "handle": "@CSDojo",
+   "tags": [
+    "cs",
+    "interview"
+   ]
+  },
+  {
+   "handle": "@NeetCode",
+   "tags": [
+    "interview",
+    "dsa"
+   ]
+  },
+  {
+   "handle": "@takeUforward",
+   "tags": [
+    "interview",
+    "dsa"
+   ]
+  },
+  {
+   "handle": "@abdul_bari",
+   "tags": [
+    "dsa",
+    "algorithms"
+   ]
+  },
+  {
+   "handle": "@Computerphile",
+   "tags": [
+    "cs"
+   ]
+  },
+  {
+   "handle": "@CS50",
+   "tags": [
+    "cs",
+    "programming"
+   ]
+  },
+  {
+   "handle": "@mitocw",
+   "tags": [
+    "math",
+    "physics",
+    "cs"
+   ]
+  },
+  {
+   "handle": "@3blue1brown",
+   "tags": [
+    "math"
+   ]
+  },
+  {
+   "handle": "@khanacademy",
+   "tags": [
+    "math",
+    "physics",
+    "general"
+   ]
+  },
+  {
+   "handle": "@TheOrganicChemistryTutor",
+   "tags": [
+    "math",
+    "physics",
+    "chemistry"
+   ]
+  },
+  {
+   "handle": "@ProfessorLeonard",
+   "tags": [
+    "math"
+   ]
+  },
+  {
+   "handle": "@statquest",
+   "tags": [
+    "data-science",
+    "stats"
+   ]
+  },
+  {
+   "handle": "@sentdex",
+   "tags": [
+    "python",
+    "data-science"
+   ]
+  },
+  {
+   "handle": "@coreyms",
+   "tags": [
+    "python"
+   ]
+  },
+  {
+   "handle": "@Fireship",
+   "tags": [
+    "programming"
+   ]
+  },
+  {
+   "handle": "@TraversyMedia",
+   "tags": [
+    "web",
+    "programming"
+   ]
+  },
+  {
+   "handle": "@programmingwithmosh",
+   "tags": [
+    "programming"
+   ]
+  },
+  {
+   "handle": "@TechWorldwithNana",
+   "tags": [
+    "devops"
+   ]
+  },
+  {
+   "handle": "@ByteByteGo",
+   "tags": [
+    "system-design"
+   ]
+  },
+  {
+   "handle": "@GauravSensei",
+   "tags": [
+    "system-design"
+   ]
+  },
+  {
+   "handle": "@hussein.nasser",
+   "tags": [
+    "backend",
+    "networking"
+   ]
+  },
+  {
+   "handle": "@jenkov",
+   "tags": [
+    "java"
+   ]
+  },
+  {
+   "handle": "@TheCherno",
+   "tags": [
+    "cpp"
+   ]
+  },
+  {
+   "handle": "@MITOpenCourseWare",
+   "tags": [
+    "cs",
+    "math"
+   ]
+  },
+  {
+   "handle": "@stanfordonline",
+   "tags": [
+    "cs",
+    "ai"
+   ]
+  },
+  {
+   "handle": "@AndrejKarpathy",
+   "tags": [
+    "ai",
+    "ml"
+   ]
+  },
+  {
+   "handle": "@3Blue1BrownLive",
+   "tags": [
+    "math"
+   ]
+  },
+  {
+   "handle": "@veritasium",
+   "tags": [
+    "physics"
+   ]
+  },
+  {
+   "handle": "@minutephysics",
+   "tags": [
+    "physics"
+   ]
+  },
+  {
+   "handle": "@PBSSpaceTime",
+   "tags": [
+    "physics"
+   ]
+  },
+  {
+   "handle": "@nptelhrd",
+   "tags": [
+    "engineering",
+    "exam-prep"
+   ]
+  },
+  {
+   "handle": "@AndrewNgDeepLearningAI",
+   "tags": [
+    "ml"
+   ]
+  },
+  {
+   "handle": "@krishnaik06",
+   "tags": [
+    "data-science",
+    "ml"
+   ]
+  },
+  {
+   "handle": "@codebasics",
+   "tags": [
+    "data-science"
+   ]
+  },
+  {
+   "handle": "@Simplilearn",
+   "tags": [
+    "general",
+    "exam-prep"
+   ]
+  },
+  {
+   "handle": "@Academind",
+   "tags": [
+    "web",
+    "programming"
+   ]
+  },
+  {
+   "handle": "@LexFridman",
+   "tags": [
+    "ai"
+   ]
+  },
+  {
+   "handle": "@NesoAcademy",
+   "tags": [
+    "biology",
+    "chemistry"
+   ]
+  },
+  {
+   "handle": "@CrashCourse",
+   "tags": [
+    "general",
+    "exam-prep"
+   ]
+  }
+ ],
+ "hi": [
+  {
+   "handle": "@CodeWithHarry",
+   "tags": [
+    "programming"
+   ]
+  },
+  {
+   "handle": "@ApnaCollegeOfficial",
+   "tags": [
+    "programming",
+    "placement"
+   ]
+  },
+  {
+   "handle": "@KhanSirPatna",
+   "tags": [
+    "exam-prep"
+   ]
+  },
+  {
+   "handle": "@PhysicsWallah",
+   "tags": [
+    "exam-prep",
+    "physics"
+   ]
+  },
+  {
+   "handle": "@Gate_Smashers",
+   "tags": [
+    "cs",
+    "gate"
+   ]
+  },
+  {
+   "handle": "@JennyslecturesCSIT",
+   "tags": [
+    "cs",
+    "gate"
+   ]
+  },
+  {
+   "handle": "@Telusko",
+   "tags": [
+    "java",
+    "programming"
+   ]
+  },
+  {
+   "handle": "@CodeHelp",
+   "tags": [
+    "dsa",
+    "programming"
+   ]
+  },
+  {
+   "handle": "@LoveBabbar",
+   "tags": [
+    "dsa"
+   ]
+  },
+  {
+   "handle": "@SheriyansCodingSchool",
+   "tags": [
+    "web"
+   ]
+  },
+  {
+   "handle": "@ChaiAurCode",
+   "tags": [
+    "web",
+    "programming"
+   ]
+  },
+  {
+   "handle": "@UnacademyJEE",
+   "tags": [
+    "exam-prep"
+   ]
+  },
+  {
+   "handle": "@VedantuJEE",
+   "tags": [
+    "exam-prep"
+   ]
+  },
+  {
+   "handle": "@EduRev",
+   "tags": [
+    "exam-prep"
+   ]
+  },
+  {
+   "handle": "@5MinutesEngineering",
+   "tags": [
+    "engineering"
+   ]
+  }
+ ]
+}

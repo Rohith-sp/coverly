@@ -19,7 +19,7 @@ from pydantic import TypeAdapter
 import db
 from config import Settings, get_settings
 from llm import LLMError
-from pipeline import cover, score, search, segment, tag, transcripts
+from pipeline import channels, cover, score, search, segment, tag, transcripts
 from schemas import (
     Coverage,
     Language,
@@ -714,6 +714,27 @@ async def _stage_search(
     ids_by_topic, misses = await asyncio.to_thread(
         _with_conn, lambda c: _cached_search(c, topics, language)
     )
+    if misses and cfg.channel_index_enabled:
+        local = await asyncio.to_thread(
+            _with_conn,
+            lambda c: channels.local_search(
+                c,
+                misses,
+                language,
+                min_hits=cfg.channel_index_min_hits,
+                min_score=cfg.channel_index_min_score,
+                max_results=cfg.search_results_per_topic,
+            ),
+        )
+        ids_by_topic.update(local.ids_by_topic)
+        misses = [t for t in misses if t.topic_id not in local.ids_by_topic]
+        log.info(
+            "job_id=%s stage=search local=%d searched=%d quota_saved=%d",
+            run.job_id,
+            len(local.ids_by_topic),
+            local.searched,
+            local.units_saved,
+        )
     if misses:
         try:
             out = await search.search_topics(
