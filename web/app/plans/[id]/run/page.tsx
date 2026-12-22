@@ -3,7 +3,7 @@
 import { Suspense, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useParams, useRouter, useSearchParams } from "next/navigation";
-import { ApiError, getJob, type JobOut, type JobStatus } from "@/lib/api";
+import { ApiError, getJob, loginHref, type JobOut, type JobStatus } from "@/lib/api";
 import { ErrorBox } from "@/components/ErrorBox";
 import { Loading } from "@/components/Loading";
 import { StepIndicator } from "@/components/StepIndicator";
@@ -138,6 +138,12 @@ function RunProgress() {
         scheduleNext(Math.min(BASE_POLL_MS * 1.35 ** idleTicks, MAX_IDLE_POLL_MS));
       } catch (err) {
         if (!alive || controller.signal.aborted) return;
+
+        if (err instanceof ApiError && err.status === 401) {
+          stopped = true;
+          window.location.assign(loginHref(window.location.pathname + window.location.search));
+          return;
+        }
 
         if (err instanceof ApiError && err.status >= 400 && err.status < 500) {
           stopped = true;

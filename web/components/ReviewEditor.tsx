@@ -3,7 +3,7 @@
 import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { MAX_TOPICS, runPlan, updateTopics, type PlanOut } from "@/lib/api";
+import { ApiError, MAX_TOPICS, loginHref, runPlan, updateTopics, type PlanOut } from "@/lib/api";
 import { ErrorBox } from "@/components/ErrorBox";
 import {
   btn2Cls,
@@ -158,6 +158,10 @@ export function ReviewEditor({ plan }: { plan: PlanOut }) {
       const { job_id } = await runPlan(plan.plan_id);
       router.push(`/plans/${plan.plan_id}/run?job=${encodeURIComponent(job_id)}`);
     } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        router.push(loginHref(`/plans/${plan.plan_id}/review`));
+        return;
+      }
       setError(err instanceof Error ? err.message : "Something went wrong.");
       setBusy(false);
     }

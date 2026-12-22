@@ -1,7 +1,9 @@
+import { redirect } from "next/navigation";
 import type { Metadata } from "next";
 import Link from "next/link";
 import {
   ApiError,
+  loginHref,
   getPlan,
   getResult,
   type PlanOut,
@@ -84,6 +86,9 @@ export default async function ResultPage({ params }: PageProps<"/plans/[id]">) {
 
   if (resultSettled.status === "rejected") {
     const err = resultSettled.reason;
+    if (err instanceof ApiError && err.status === 401) {
+      redirect(loginHref(`/plans/${id}`));
+    }
     if (err instanceof ApiError && (err.status === 404 || err.status === 409)) {
       return (
         <div className="mx-auto max-w-3xl space-y-8">
@@ -212,6 +217,20 @@ export default async function ResultPage({ params }: PageProps<"/plans/[id]">) {
           {items.length}
         </Stat>
       </section>
+
+      {result.warnings && result.warnings.length > 0 && (
+        <aside
+          role="note"
+          aria-label="Notices about this result"
+          className="rounded-lg border border-line bg-surface-2/60 px-4 py-3 text-xs leading-relaxed text-ink-3"
+        >
+          <ul className="space-y-1">
+            {result.warnings.map((w, i) => (
+              <li key={i}>{w}</li>
+            ))}
+          </ul>
+        </aside>
+      )}
 
       {items.length === 0 ? (
         <section className={`${cardCls} space-y-4 p-10 text-center`}>
