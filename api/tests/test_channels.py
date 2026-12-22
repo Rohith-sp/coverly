@@ -157,3 +157,50 @@ def test_channels_file_valid() -> None:
     handles = channels.load_handles()
     assert len(data["en"]) >= 30 and len(data["hi"]) >= 10
     assert all(h.startswith("@") for h, _ in handles)
+
+
+def test_claim_daily_run_once_per_utc_day(conn: db.Connection) -> None:
+    from datetime import date
+
+    from pipeline.channels import claim_daily_run
+
+    d1, d2 = date(2026, 1, 1), date(2026, 1, 2)
+    assert claim_daily_run(conn, "x", d1) is True
+    assert claim_daily_run(conn, "x", d1) is False
+    assert claim_daily_run(conn, "y", d1) is True  # independent per name
+    assert claim_daily_run(conn, "x", date(2025, 12, 31)) is False  # never goes backwards
+    assert claim_daily_run(conn, "x", d2) is True
+
+
+@pytest.mark.anyio
+async def test_maybe_daily_refresh_guards(db_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from datetime import UTC, datetime
+
+    from config import get_settings
+    from pipeline import channels
+
+    calls: list[int] = []
+
+    async def fake_refresh(*_a: object, **_k: object) -> channels.RefreshStats:
+        calls.append(1)
+        return channels.RefreshStats()
+
+    monkeypatch.setattr(channels, "refresh", fake_refresh)
+    monkeypatch.setattr(channels, "load_handles", lambda *_a, **_k: [])
+    c = db.connect(db_path)
+    db.init_schema(c)
+    c.close()
+    cfg = get_settings()
+    monkeypatch.setattr(cfg, "youtube_api_key", "k")
+    monkeypatch.setattr(cfg, "channel_index_enabled", True)
+    monkeypatch.setattr(cfg, "channel_index_refresh_hour_utc", 3)
+    async with httpx.AsyncClient() as http:
+        early = datetime(2026, 1, 1, 2, 0, tzinfo=UTC)
+        assert await channels.maybe_daily_refresh(http, early) is False
+        t = datetime(2026, 1, 1, 3, 30, tzinfo=UTC)
+        assert await channels.maybe_daily_refresh(http, t) is True
+        assert await channels.maybe_daily_refresh(http, t) is False
+        assert await channels.maybe_daily_refresh(http, t.replace(day=2)) is True
+        monkeypatch.setattr(cfg, "channel_index_enabled", False)
+        assert await channels.maybe_daily_refresh(http, t.replace(day=3)) is False
+    assert len(calls) == 2

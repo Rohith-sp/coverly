@@ -322,6 +322,17 @@ MIGRATIONS: list[tuple[int, tuple[str, ...], tuple[str, ...]]] = [
             "ALTER TABLE item_progress ADD COLUMN IF NOT EXISTS cal_after_ratio REAL",
         ),
     ),
+    (
+        7,  # once-per-UTC-day guard for background maintenance (e.g. channel index refresh)
+        (
+            "CREATE TABLE IF NOT EXISTS maintenance_runs ("
+            "name TEXT PRIMARY KEY, last_run_date TEXT NOT NULL)",
+        ),
+        (
+            "CREATE TABLE IF NOT EXISTS maintenance_runs ("
+            "name TEXT PRIMARY KEY, last_run_date TEXT NOT NULL)",
+        ),
+    ),
 ]
 _SCHEMA_VERSION_DDL = (
     "CREATE TABLE IF NOT EXISTS schema_version ("

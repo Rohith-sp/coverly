@@ -70,6 +70,7 @@ class Settings(BaseSettings):
     search_results_per_topic: int = Field(default=25, ge=1, le=50)
     min_video_views: int = Field(default=1000, ge=0)
     channel_index_enabled: bool = True
+    channel_index_refresh_hour_utc: int = Field(default=3, ge=0, le=23)
     channel_index_max_pages: int = Field(default=20, ge=1, le=200)
     channel_index_min_hits: int = Field(default=5, ge=1, le=50)
     channel_index_min_score: float = Field(default=3.0, ge=0)
