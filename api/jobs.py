@@ -356,7 +356,7 @@ def _cached_search(
     """Split topics into (cached ids by topic, topics still to search)."""
     if not topics:
         return {}, []
-    queries_by_tid = {t.topic_id: search.build_query(t, language) for t in topics}
+    queries_by_tid = {t.topic_id: search.cache_key(t, language) for t in topics}
     unique_queries = list(dict.fromkeys(queries_by_tid.values()))
     cutoff = db.utc_cutoff(conn, days=SEARCH_TTL_DAYS)
     cached: dict[str, list[str]] = {}
@@ -385,7 +385,7 @@ def _store_search(
     conn: db.Connection, topics: list[Topic], ids: dict[str, list[str]], language: Language
 ) -> None:
     by_query = {
-        search.build_query(t, language): json.dumps(ids[t.topic_id])
+        search.cache_key(t, language): json.dumps(ids[t.topic_id])
         for t in topics
         if t.topic_id in ids
     }
@@ -397,6 +397,51 @@ def _store_search(
         " ON CONFLICT (query, language) DO UPDATE SET"
         " video_ids=excluded.video_ids, cached_at=CURRENT_TIMESTAMP",
         [(q, language, payload) for q, payload in by_query.items()],
+    )
+    conn.commit()
+
+
+_TAG_CACHE_RESULT = TypeAdapter(tuple[int, float] | None)
+
+
+def _load_tag_cache(conn: db.Connection, segment_ids: list[str]) -> tag.TagCache:
+    """Shared tag_cache rows for these segments (any topic; the tagger filters by hash)."""
+    out: dict[tuple[str, str, str], tuple[int, float] | None] = {}
+    for i in range(0, len(segment_ids), 500):
+        chunk = segment_ids[i : i + 500]
+        marks = ",".join("?" * len(chunk))
+        rows = conn.execute(
+            f"SELECT segment_id, topic_hash, text_hash, result_json FROM tag_cache"  # noqa: S608
+            f" WHERE segment_id IN ({marks})",
+            chunk,
+        ).fetchall()
+        for r in rows:
+            try:
+                out[(r["segment_id"], r["topic_hash"], r["text_hash"])] = (
+                    _TAG_CACHE_RESULT.validate_json(r["result_json"])
+                )
+            except ValueError:
+                continue  # corrupt row: treat as a miss
+    return out
+
+
+def _store_tag_cache(conn: db.Connection, entries: tuple[tag.CacheEntry, ...]) -> None:
+    if not entries:
+        return
+    conn.executemany(
+        "INSERT INTO tag_cache (segment_id, topic_hash, text_hash, result_json)"
+        " VALUES (?, ?, ?, ?)"
+        " ON CONFLICT (segment_id, topic_hash, text_hash) DO UPDATE SET"
+        " result_json=excluded.result_json, created_at=CURRENT_TIMESTAMP",
+        [
+            (
+                e.segment_id,
+                e.topic_hash,
+                e.text_hash,
+                json.dumps(None if e.depth is None else [e.depth, e.confidence]),
+            )
+            for e in entries
+        ],
     )
     conn.commit()
 
@@ -801,14 +846,23 @@ async def _stage_tag(
                 "tagging", lo + (hi - lo) * done // max(total, 1), f"Tagged {done}/{total} batches"
             )
 
+        cache: tag.TagCache | None = None
+        if cfg.tag_cache_enabled:
+            seg_ids = [s.id for s in chosen]
+            cache = await asyncio.to_thread(_with_conn, lambda c: _load_tag_cache(c, seg_ids))
         try:
-            tout = await tag.tag_segments(client, topics, chosen, cfg, on_batch=on_batch)
+            tout = await tag.tag_segments(
+                client, topics, chosen, cfg, on_batch=on_batch, cache=cache
+            )
         except (httpx.HTTPError, LLMError) as exc:
             log.warning("job_id=%s stage=tag error=%s", run.job_id, _err(exc))
             notes.append("tagging failed")
         else:
             tags = tout.tags
             run.tokens += tout.tokens
+            if cache is not None:
+                log.info("job_id=%s stage=tag cache_hits=%d", run.job_id, tout.cache_hits)
+                await asyncio.to_thread(_with_conn, lambda c: _store_tag_cache(c, tout.new_entries))
             if tout.failed_batches:
                 notes.append(f"{tout.failed_batches} tag batches failed")
     run.stage_done("tag")

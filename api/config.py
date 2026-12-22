@@ -73,6 +73,7 @@ class Settings(BaseSettings):
     segment_window_seconds: int = Field(default=240, ge=30, le=3600)
     segment_text_max_chars: int = Field(default=1500, ge=20, le=10000)
     tag_videos_per_topic: int = Field(default=5, ge=1, le=20)
+    tag_cache_enabled: bool = True  # shared (segment, topic) tag cache across plans/users
     tag_batch_size: int = Field(default=8, ge=1, le=20)
     tag_confidence_min: float = Field(default=0.6, ge=0.0, le=1.0)
     cors_origin: str = "http://localhost:3000"

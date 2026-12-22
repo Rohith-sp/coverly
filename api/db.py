@@ -258,6 +258,21 @@ MIGRATIONS: list[tuple[int, tuple[str, ...], tuple[str, ...]]] = [
         ("ALTER TABLE results ADD COLUMN warnings_json TEXT",),
         ("ALTER TABLE results ADD COLUMN IF NOT EXISTS warnings_json TEXT",),
     ),
+    (
+        3,
+        (
+            "CREATE TABLE IF NOT EXISTS tag_cache ("
+            "segment_id TEXT NOT NULL, topic_hash TEXT NOT NULL, text_hash TEXT NOT NULL,"
+            " result_json TEXT NOT NULL, created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,"
+            " PRIMARY KEY (segment_id, topic_hash, text_hash))",
+        ),
+        (
+            "CREATE TABLE IF NOT EXISTS tag_cache ("
+            "segment_id TEXT NOT NULL, topic_hash TEXT NOT NULL, text_hash TEXT NOT NULL,"
+            " result_json TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,"
+            " PRIMARY KEY (segment_id, topic_hash, text_hash))",
+        ),
+    ),
 ]
 _SCHEMA_VERSION_DDL = (
     "CREATE TABLE IF NOT EXISTS schema_version ("

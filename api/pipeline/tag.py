@@ -5,19 +5,20 @@ batches to the small model and keeps only tags that reference plan topics and ba
 """
 
 import asyncio
+import hashlib
 import json
 import logging
 import re
 import unicodedata
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from itertools import pairwise
-from typing import NamedTuple
+from typing import NamedTuple, cast
 
 import httpx
 
 import llm
 from config import Settings, get_settings
-from schemas import LLMTagBatch, Segment, Tag, Topic, Video
+from schemas import Depth, LLMTagBatch, Segment, Tag, Topic, Video
 
 log = logging.getLogger(__name__)
 
@@ -60,10 +61,55 @@ async def _sleep(seconds: float) -> None:
     await asyncio.sleep(seconds)
 
 
+# Bump when SYSTEM_PROMPT or tagging semantics change: it is part of every tag_cache key.
+TAG_PROMPT_VERSION = "1"
+_PUNCT = re.compile(r"[^\w\s]+")
+_SPACE = re.compile(r"\s+")
+
+
+class CacheEntry(NamedTuple):
+    """One shared tag_cache row. `depth` None is a negative ("segment does not cover topic")."""
+
+    segment_id: str
+    topic_hash: str
+    text_hash: str
+    depth: int | None
+    confidence: float
+
+
+# (segment_id, topic_hash, text_hash) -> (depth, confidence), or None for a cached negative.
+TagCache = Mapping[tuple[str, str, str], tuple[int, float] | None]
+
+
 class TagOutcome(NamedTuple):
     tags: list[Tag]
     tokens: int
     failed_batches: int
+    cache_hits: int = 0  # (segment, topic) pairs answered from the cache
+    new_entries: tuple[CacheEntry, ...] = ()  # cache rows the caller should persist
+
+
+def _norm(text: str) -> str:
+    return _SPACE.sub(" ", _PUNCT.sub(" ", unicodedata.normalize("NFKC", text).casefold())).strip()
+
+
+def model_id(settings: Settings) -> str:
+    """Small-tier model name(s); a different model tags differently, so it keys the cache."""
+    return ",".join(p.model_small for p in settings.llm_providers_for("small"))
+
+
+def topic_hash(topic: Topic, model: str) -> str:
+    """Level-independent: depth/confidence come from the segment text, not the plan's level.
+
+    The prompt only depends on module + name text, so topic ids and positions stay out.
+    """
+    raw = f"{TAG_PROMPT_VERSION}|{model}|{_norm(topic.module)}|{_norm(topic.name)}"
+    return hashlib.sha256(raw.encode()).hexdigest()[:32]
+
+
+def text_hash(text: str, max_chars: int) -> str:
+    """Hash of the text the LLM actually sees, so a re-windowed segment id misses the cache."""
+    return hashlib.sha256(text[:max_chars].encode()).hexdigest()[:16]
 
 
 def _word_list(text: str) -> list[str]:
@@ -360,28 +406,68 @@ async def tag_segments(
     segments: list[Segment],
     settings: Settings | None = None,
     on_batch: Callable[[int, int], Awaitable[None]] | None = None,
+    cache: TagCache | None = None,
 ) -> TagOutcome:
     """Tag segments in bounded concurrent batches. Failed batches are skipped, never raised.
 
     `on_batch(done, total)` is awaited after each batch finishes (progress / heartbeat).
+    With `cache`, (segment, topic) pairs found there (negatives included) are not sent to the
+    LLM; only each segment's missing topics are asked, and the answers come back in
+    `TagOutcome.new_entries` for the caller to persist. `cache=None` disables caching.
     """
     settings = settings or get_settings()
     size = max(1, settings.tag_batch_size)
-    batches = [segments[i : i + size] for i in range(0, len(segments), size)]
+    best: dict[tuple[str, str], Tag] = {}
+    conf_min = settings.tag_confidence_min
+    hashes: dict[str, str] = {}
+    hits = 0
+    # Segments grouped by which topics still need the LLM, so each prompt lists only those.
+    groups: dict[tuple[str, ...], list[Segment]] = {}
+    if cache is None:
+        groups[tuple(t.topic_id for t in topics)] = list(segments)
+    else:
+        mid = model_id(settings)
+        hashes = {t.topic_id: topic_hash(t, mid) for t in topics}
+        for seg in segments:
+            th = text_hash(seg.text, settings.segment_text_max_chars)
+            missing: list[str] = []
+            for t in topics:
+                ckey = (seg.id, hashes[t.topic_id], th)
+                if ckey not in cache:
+                    missing.append(t.topic_id)
+                    continue
+                hits += 1
+                hit = cache[ckey]
+                if hit is not None:
+                    depth, conf = hit
+                    best[(seg.id, t.topic_id)] = Tag(
+                        segment_id=seg.id,
+                        topic_id=t.topic_id,
+                        depth=cast(Depth, depth),
+                        confidence=conf,
+                    )
+            if missing:
+                groups.setdefault(tuple(missing), []).append(seg)
+    by_id = {t.topic_id: t for t in topics}
+    work: list[tuple[list[Topic], list[Segment]]] = []
+    for missing_ids, segs in groups.items():
+        sub = [by_id[tid] for tid in missing_ids]
+        work.extend((sub, segs[i : i + size]) for i in range(0, len(segs), size))
     sem = asyncio.Semaphore(max(2, len(settings.groq_api_keys) * 2))
 
     finished = 0
 
-    async def run_one(index: int, batch: list[Segment]) -> tuple[list[Tag] | None, int]:
+    async def run_one(index: int) -> tuple[list[Tag] | None, int]:
         nonlocal finished
+        sub, batch = work[index]
         async with sem:
-            out = await _tag_batch(client, index, topics, batch, settings)
+            out = await _tag_batch(client, index, sub, batch, settings)
         finished += 1
         if on_batch is not None:
-            await on_batch(finished, len(batches))
+            await on_batch(finished, len(work))
         return out
 
-    tasks = [asyncio.ensure_future(run_one(i, b)) for i, b in enumerate(batches)]
+    tasks = [asyncio.ensure_future(run_one(i)) for i in range(len(work))]
     try:
         results = await asyncio.gather(*tasks)
     except BaseException:
@@ -390,24 +476,41 @@ async def tag_segments(
         for task in tasks:
             task.cancel()
         raise
-    best: dict[tuple[str, str], Tag] = {}
-    conf_min = settings.tag_confidence_min
     tokens = failed = 0
-    for tags, used in results:
+    ok_batches: list[tuple[list[Topic], list[Segment]]] = []
+    for (sub, batch), (tags, used) in zip(work, results, strict=True):
         tokens += used
         if tags is None:
             failed += 1
             continue
+        ok_batches.append((sub, batch))
         for tag in tags:
             key = (tag.segment_id, tag.topic_id)
             if key not in best or _tag_rank(tag, conf_min) > _tag_rank(best[key], conf_min):
                 best[key] = tag
+    entries: list[CacheEntry] = []
+    if cache is not None:
+        for sub, batch in ok_batches:
+            for seg in batch:
+                th = text_hash(seg.text, settings.segment_text_max_chars)
+                for t in sub:
+                    got = best.get((seg.id, t.topic_id))
+                    entries.append(
+                        CacheEntry(
+                            seg.id,
+                            hashes[t.topic_id],
+                            th,
+                            None if got is None else got.depth,
+                            0.0 if got is None else got.confidence,
+                        )
+                    )
     log.info(
-        "tag segments=%d batches=%d failed=%d tags=%d tokens=%d",
+        "tag segments=%d batches=%d failed=%d tags=%d tokens=%d cache_hits=%d",
         len(segments),
-        len(batches),
+        len(work),
         failed,
         len(best),
         tokens,
+        hits,
     )
-    return TagOutcome(list(best.values()), tokens, failed)
+    return TagOutcome(list(best.values()), tokens, failed, hits, tuple(entries))

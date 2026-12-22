@@ -13,6 +13,7 @@ import asyncio
 import logging
 import random
 import re
+import unicodedata
 from dataclasses import dataclass
 from typing import Any, NamedTuple, TypeGuard
 
@@ -91,6 +92,37 @@ def _in_name(word: str, name_words: list[str]) -> bool:
         w == word or (min(len(w), len(word)) >= 3 and (w.startswith(word) or word.startswith(w)))
         for w in name_words
     )
+
+
+_KEY_PUNCT = re.compile(r"[^\w\s+#]+")  # keep + and # so "c++" / "c#" stay distinct from "c"
+_FILLER_PHRASES = re.compile(
+    r"\b(?:an? )?(?:introduction to|intro to|introduction|what is|what are|what s|how to"
+    r"|tutorials?|explained|for beginners|for dummies|crash course|full course|deep dive)\b"
+)
+_TRAILING_WORDS = frozenset(
+    {"beginner", "beginners", "basic", "basics", "advanced", "intermediate", "interview",
+     "algorithm", "algorithms", "course", "guide", "hindi"}
+)  # fmt: skip
+
+
+def normalize_query(query: str) -> str:
+    """Cache key form of a search query so near-identical topics share one entry.
+
+    Casefold, drop punctuation and filler ("introduction to", "what is", "tutorial",
+    "explained"), collapse whitespace, strip trailing level words. Never returns an empty
+    string for a non-empty query.
+    """
+    text = _KEY_PUNCT.sub(" ", unicodedata.normalize("NFKC", query).casefold())
+    text = " ".join(text.split())
+    words = " ".join(_FILLER_PHRASES.sub(" ", text).split()).split()
+    while words and words[-1] in _TRAILING_WORDS:
+        words.pop()
+    return " ".join(words) or text
+
+
+def cache_key(topic: Topic, language: Language) -> str:
+    """`search_cache.query` value for a topic (language is the other half of the key)."""
+    return normalize_query(build_query(topic, language))
 
 
 def build_query(topic: Topic, language: Language) -> str:
