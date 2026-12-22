@@ -40,6 +40,11 @@ def _video(vid: str) -> Video:
 
 @pytest.fixture(autouse=True)
 def mocks(monkeypatch: pytest.MonkeyPatch, db_path: Path) -> None:
+    apply_mocks(monkeypatch)
+
+
+def apply_mocks(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Stub YouTube/Groq-facing pipeline stages (shared with the Postgres integration test)."""
     monkeypatch.setenv("GROQ_API_KEY_1", "k")
     monkeypatch.setenv("YOUTUBE_API_KEY", "yt")
     from config import get_settings
