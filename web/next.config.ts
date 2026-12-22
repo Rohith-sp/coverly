@@ -1,4 +1,5 @@
 import type { NextConfig } from "next";
+import { withSentryConfig } from "@sentry/nextjs/config";
 
 const rawApiUrl = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
 let apiOrigin = "http://localhost:8000";
@@ -21,6 +22,16 @@ if (rawSupabaseUrl) {
 const connectSources = ["'self'", apiOrigin, "https://*.supabase.co"];
 if (supabaseOrigin && !connectSources.includes(supabaseOrigin)) {
   connectSources.push(supabaseOrigin);
+}
+
+const rawSentryDsn = process.env.NEXT_PUBLIC_SENTRY_DSN?.trim() ?? "";
+if (rawSentryDsn) {
+  try {
+    // Ingest host (e.g. o123.ingest.sentry.io) must be allowed in connect-src.
+    connectSources.push(new URL(rawSentryDsn).origin);
+  } catch {
+    // invalid DSN: Sentry stays disabled
+  }
 }
 
 const isDev = process.env.NODE_ENV !== "production";
@@ -80,4 +91,12 @@ const nextConfig: NextConfig = {
   },
 };
 
-export default nextConfig;
+// Source-map upload only runs when SENTRY_AUTH_TOKEN is set; otherwise the build is untouched.
+export default withSentryConfig(nextConfig, {
+  org: process.env.SENTRY_ORG,
+  project: process.env.SENTRY_PROJECT,
+  authToken: process.env.SENTRY_AUTH_TOKEN,
+  silent: true,
+  telemetry: false,
+  sourcemaps: { disable: !process.env.SENTRY_AUTH_TOKEN },
+});
