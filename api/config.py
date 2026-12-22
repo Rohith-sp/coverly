@@ -2,6 +2,7 @@
 
 from functools import lru_cache
 from pathlib import Path
+from typing import Literal
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 from pydantic import Field, field_validator
@@ -48,6 +49,10 @@ class Settings(BaseSettings):
     vapid_private_key: str = ""
     vapid_subject: str = ""
     background_loop: bool = True
+    run_mode: Literal["inline", "api"] = "inline"
+    worker_concurrency: int = Field(default=2, ge=1, le=16)
+    max_plans_per_day: int = Field(default=3, ge=1)
+    max_concurrent_runs_per_user: int = Field(default=1, ge=1)
 
     @field_validator("supabase_url")
     @classmethod

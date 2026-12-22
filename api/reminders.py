@@ -1,22 +1,66 @@
 """Minute loop started in the app lifespan: due syncs, daily session rollover, push reminders.
 
-Safe with several workers: syncs are claimed with an atomic UPDATE (`sessions.claim_due`) and
-reminders with an INSERT into `push_log` (`push.tick`).
+Only the leader runs a tick: on Postgres one process holds a session advisory lock, on SQLite
+(single process) every caller is the leader. Syncs are claimed with an atomic UPDATE
+(`sessions.claim_due`) and reminders with an INSERT into `push_log` (`push.tick`) as a backstop.
 """
 
 import asyncio
 import logging
 from datetime import UTC, datetime
+from typing import Any
 
 import httpx
+import psycopg
 
 import db
 import push
 import sessions
 import sync
+from config import get_settings
 
 log = logging.getLogger(__name__)
 INTERVAL_S = 60.0
+LEADER_LOCK_KEY = 726383
+_leader_conn: psycopg.Connection[Any] | None = None
+
+
+def is_leader() -> bool:
+    """True if this process may run singleton loops (Postgres advisory lock; SQLite: always)."""
+    global _leader_conn
+    cfg = get_settings()
+    if not cfg.is_postgres:
+        return True
+    try:
+        if _leader_conn is not None and not _leader_conn.closed:
+            _leader_conn.execute("SELECT 1")  # still connected, so the lock is still held
+            return True
+    except psycopg.Error:
+        release_leader()
+    try:
+        conn: psycopg.Connection[Any] = psycopg.connect(
+            cfg.postgres_url, autocommit=True, prepare_threshold=None, connect_timeout=10
+        )
+        row = conn.execute("SELECT pg_try_advisory_lock(%s)", (LEADER_LOCK_KEY,)).fetchone()
+    except psycopg.Error:
+        log.warning("leader lock check failed")
+        return False
+    if row is not None and row[0] is True:
+        _leader_conn = conn
+        return True
+    conn.close()
+    return False
+
+
+def release_leader() -> None:
+    """Drop the leader lock (closing the session releases it)."""
+    global _leader_conn
+    if _leader_conn is not None:
+        try:
+            _leader_conn.close()
+        except psycopg.Error:
+            pass
+        _leader_conn = None
 
 
 async def run_once(http: httpx.AsyncClient, now: datetime | None = None) -> None:
@@ -37,6 +81,8 @@ async def loop(http: httpx.AsyncClient) -> None:
     while True:
         await asyncio.sleep(INTERVAL_S)
         try:
+            if not await asyncio.to_thread(is_leader):
+                continue
             await run_once(http)
         except asyncio.CancelledError:
             raise

@@ -28,3 +28,30 @@ services:
         value: "false"
       - key: DAILY_QUOTA_LIMIT
         value: "10000"
+      - key: RUN_MODE
+        value: api
+  - type: worker
+    name: coverly-worker
+    runtime: docker
+    rootDir: api
+    dockerfilePath: ./Dockerfile
+    dockerCommand: python -m worker
+    envVars:
+      - key: RUN_MODE
+        value: api
+      - key: WORKER_CONCURRENCY
+        value: "2"
+      - key: YOUTUBE_API_KEY
+        sync: false
+      - key: GROQ_API_KEY_1
+        sync: false
+      - key: GROQ_API_KEY_2
+        sync: false
+      - key: LLM_MODEL_LARGE
+        value: openai/gpt-oss-120b
+      - key: LLM_MODEL_SMALL
+        value: openai/gpt-oss-20b
+      - key: DB_URL
+        sync: false
+      - key: DAILY_QUOTA_LIMIT
+        value: "10000"

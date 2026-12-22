@@ -1,3 +1,4 @@
+import asyncio
 import time
 from pathlib import Path
 
@@ -10,6 +11,7 @@ from jwt.algorithms import ECAlgorithm
 from pydantic import ValidationError
 
 import db
+import worker
 from config import Settings, get_settings
 from pipeline import parse, search, tag, transcripts
 from schemas import ModuleOut, Segment, Tag, TopicOut, Transcript, TranscriptLine, Video
@@ -304,6 +306,7 @@ def test_cross_user_isolation_and_list_plans(
     run_a = client.post(f"/plans/{plan_a}/run", headers=headers_a)
     assert run_a.status_code == 200
     job_a = run_a.json()["job_id"]
+    assert asyncio.run(worker.run_pending()) == 1
 
     # User B cannot access or mutate User A's plan, result, or job
     assert client.get(f"/plans/{plan_a}", headers=headers_b).status_code == 403

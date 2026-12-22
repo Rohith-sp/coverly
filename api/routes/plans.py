@@ -5,7 +5,7 @@ from datetime import datetime
 from typing import Annotated, cast
 
 import httpx
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Path, Request
+from fastapi import APIRouter, Depends, HTTPException, Path, Request
 
 import db
 import jobs
@@ -33,7 +33,6 @@ log = logging.getLogger(__name__)
 router = APIRouter()
 Conn = Annotated[db.Connection, Depends(get_conn)]
 PlanIdPath = Annotated[str, Path(min_length=1, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")]
-TOPIC_QUOTA_UNITS = 100  # one search.list per topic
 MAX_TOPIC_ID_LEN = 64
 
 
@@ -239,37 +238,55 @@ def update_topics(plan_id: PlanIdPath, body: TopicsUpdate, conn: Conn, user: Cur
     return Ok()
 
 
+def _owner_key(request: Request, user: AuthUser | None) -> str:
+    if user is not None:
+        return f"u:{user.user_id}"
+    return f"ip:{request.client.host if request.client else 'unknown'}"
+
+
+def _limit_error(code: str, message: str, retry_after_s: int) -> HTTPException:
+    return HTTPException(
+        429,
+        detail={"code": code, "message": message, "retry_after_s": retry_after_s},
+        headers={"Retry-After": str(retry_after_s)},
+    )
+
+
 @router.post("/plans/{plan_id}/run")
 def run_plan(
     plan_id: PlanIdPath,
     request: Request,
-    tasks: BackgroundTasks,
     conn: Conn,
     user: CurrentUser,
 ) -> RunOut:
-    db.acquire_job_lock(conn)
+    """Validate limits, reserve YouTube quota and enqueue a job; a worker runs it."""
+    cfg = get_settings()
+    db.acquire_job_lock(conn)  # serializes limit checks + reservation across requests
     plan = _plan_row(conn, plan_id, user)
     if jobs.has_active_job(conn, plan_id):
         raise HTTPException(409, "A run for this plan is already in progress")
-    if jobs.has_active_job(conn):
-        raise HTTPException(429, "Another plan is running")
+    owner = _owner_key(request, user)
+    midnight = jobs.seconds_until_utc_midnight()
+    if jobs.active_runs_for_owner(conn, owner) >= cfg.max_concurrent_runs_per_user:
+        raise _limit_error(
+            "too_many_concurrent_runs", "Finish your current run before starting another", 30
+        )
+    if jobs.runs_today_for_owner(conn, owner) >= cfg.max_plans_per_day:
+        raise _limit_error(
+            "daily_plan_limit", f"Daily limit of {cfg.max_plans_per_day} runs reached", midnight
+        )
     misses = jobs.uncached_topic_count(conn, plan_id, cast(Language, plan["language"]))
+    reserve = jobs.quota_reservation(misses)
     used = jobs.quota_used_today(conn)
-    limit = get_settings().daily_quota_limit
-    if misses > 0 and used + misses * TOPIC_QUOTA_UNITS > limit:
-        raise HTTPException(
-            429, f"Daily YouTube quota too low: {used} of {limit} units used, try again tomorrow"
+    if reserve > 0 and used + reserve > cfg.daily_quota_limit:
+        raise _limit_error(
+            "quota_full_today", "Free YouTube quota is used up for today; back tomorrow", midnight
         )
     job_id = uuid.uuid4().hex
     conn.execute(
-        "INSERT INTO jobs (id, plan_id, status) VALUES (?, ?, 'queued')", (job_id, plan_id)
+        "INSERT INTO jobs (id, plan_id, status, quota_reserved, owner_key)"
+        " VALUES (?, ?, 'queued', ?, ?)",
+        (job_id, plan_id, reserve, owner),
     )
     conn.commit()
-    raw_http = getattr(request.app.state, "http", None)
-    http_client = (
-        raw_http if isinstance(raw_http, httpx.AsyncClient) and not raw_http.is_closed else None
-    )
-    raw_tasks = getattr(request.app.state, "tasks", None)
-    tasks_set = cast(set[asyncio.Task[None]], raw_tasks) if isinstance(raw_tasks, set) else None
-    tasks.add_task(jobs.run_job, job_id, plan_id, http_client, tasks_set)
     return RunOut(job_id=job_id)

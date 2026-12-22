@@ -36,16 +36,22 @@ def get_job(
         raise HTTPException(404, "Job not found")
     if user is not None and r["user_id"] != user.user_id:
         raise HTTPException(403, "Not authorized for this job")
-    last_seen = _as_utc(r["updated_at"]) or _as_utc(r["started_at"])
+    seen = [_as_utc(r["updated_at"]), _as_utc(r["heartbeat_at"]), _as_utc(r["started_at"])]
+    last_seen = max((t for t in seen if t is not None), default=None)
     cutoff_dt = datetime.now(UTC) - timedelta(minutes=jobs.STALE_JOB_MINUTES)
-    if r["status"] not in ("done", "failed") and last_seen is not None and last_seen < cutoff_dt:
+    if (
+        r["status"] not in ("done", "failed", "queued")
+        and last_seen is not None
+        and last_seen < cutoff_dt
+    ):
         cutoff = db.utc_cutoff(conn, minutes=jobs.STALE_JOB_MINUTES)
         conn.execute(
             "UPDATE jobs SET status=?, message=?, updated_at=CURRENT_TIMESTAMP,"
             " finished_at=CURRENT_TIMESTAMP"
             " WHERE id=? AND status NOT IN ('done', 'failed')"
-            " AND COALESCE(updated_at, started_at) < ?",
-            ("failed", jobs.STALE_MESSAGE, job_id, cutoff),
+            " AND status <> 'queued' AND COALESCE(updated_at, started_at) < ?"
+            " AND COALESCE(heartbeat_at, started_at) < ?",
+            ("failed", jobs.STALE_MESSAGE, job_id, cutoff, cutoff),
         )
         conn.commit()
         refreshed = conn.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
