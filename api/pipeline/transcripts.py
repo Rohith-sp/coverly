@@ -9,6 +9,7 @@ import asyncio
 import logging
 import re
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 
 import requests
@@ -21,6 +22,7 @@ from youtube_transcript_api._errors import (
 )
 from youtube_transcript_api.proxies import GenericProxyConfig
 
+import transcript_queue
 from config import get_settings
 from schemas import Language, Transcript, TranscriptLine
 
@@ -41,6 +43,9 @@ _CHAPTER = re.compile(
 _thread_local = threading.local()
 _blocked_lock = threading.Lock()
 _blocked_count = 0
+_remote_ok = 0
+_remote_timeouts = 0
+_local_blocked_until = 0.0  # monotonic; auto mode skips local fetches until then
 _EXECUTOR = ThreadPoolExecutor(max_workers=EXECUTOR_WORKERS, thread_name_prefix="transcript")
 
 
@@ -139,15 +144,13 @@ def _fetch_sync(video_id: str, languages: list[str]) -> Transcript:
     return Transcript(video_id=video_id, language=fetched.language_code, source=source, lines=lines)
 
 
-async def fetch_transcript(
-    video_id: str, languages: list[str], sem: asyncio.Semaphore
-) -> Transcript:
-    """Never raises for missing/blocked/slow transcripts; returns `source="none"` instead.
+def remote_stats() -> tuple[int, int]:
+    """Process-wide `(fetched by remote worker, timed out waiting for it)`."""
+    with _blocked_lock:
+        return _remote_ok, _remote_timeouts
 
-    `blocked=True` marks YouTube refusing the server IP so callers can report it.
-    """
-    if not _VIDEO_ID.match(video_id):
-        return _empty(video_id)
+
+async def _fetch_local(video_id: str, languages: list[str], sem: asyncio.Semaphore) -> Transcript:
     async with sem:
         loop = asyncio.get_running_loop()
         try:
@@ -158,6 +161,56 @@ async def fetch_transcript(
         except TimeoutError:
             log.warning("stage=transcript video_id=%s timeout s=%.0f", video_id, FETCH_TIMEOUT_S)
             return _empty(video_id)
+
+
+async def _fetch_remote(video_id: str, languages: list[str]) -> Transcript:
+    """Enqueue for the home worker and poll the shared cache; times out as blocked."""
+    global _remote_ok, _remote_timeouts
+    cfg = get_settings()
+    await asyncio.to_thread(transcript_queue.enqueue, video_id, languages)
+    deadline = time.monotonic() + cfg.transcript_remote_wait_s
+    delay = 1.0
+    while True:
+        status, source = await asyncio.to_thread(transcript_queue.poll, video_id)
+        if source not in (None, "none"):
+            tr = await asyncio.to_thread(transcript_queue.load, video_id)
+            if tr is not None:
+                with _blocked_lock:
+                    _remote_ok += 1
+                return tr
+        if status == "done":  # worker finished: video has no transcript
+            return _empty(video_id)
+        if time.monotonic() >= deadline:
+            break
+        await asyncio.sleep(min(delay, max(0.0, deadline - time.monotonic())))
+        delay = min(delay * 1.5, 10.0)
+    with _blocked_lock:
+        _remote_timeouts += 1
+    log.warning("stage=transcript video_id=%s remote wait timed out", video_id)
+    return _empty(video_id, blocked=True)
+
+
+async def fetch_transcript(
+    video_id: str, languages: list[str], sem: asyncio.Semaphore
+) -> Transcript:
+    """Never raises for missing/blocked/slow transcripts; returns `source="none"` instead.
+
+    `blocked=True` marks YouTube refusing the server IP (or the remote worker not answering in
+    time) so callers can report it. Mode comes from `TRANSCRIPT_MODE` (local/remote/auto).
+    """
+    global _local_blocked_until
+    if not _VIDEO_ID.match(video_id):
+        return _empty(video_id)
+    mode = get_settings().transcript_mode
+    if mode == "local":
+        return await _fetch_local(video_id, languages, sem)
+    if mode == "auto" and time.monotonic() >= _local_blocked_until:
+        tr = await _fetch_local(video_id, languages, sem)
+        if not tr.blocked:
+            return tr
+        _local_blocked_until = time.monotonic() + get_settings().transcript_block_cooldown_s
+        log.warning("stage=transcript local blocked; using remote worker for next cooldown")
+    return await _fetch_remote(video_id, languages)
 
 
 def _to_seconds(stamp: str) -> int:

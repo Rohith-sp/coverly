@@ -252,11 +252,24 @@ PG_SCHEMA = (
 # Ordered, append-only migrations applied once each after the idempotent baseline schema
 # (counted as version 1). Each entry: (version, SQLite statements, Postgres statements).
 BASELINE_VERSION = 1
+_TRANSCRIPT_TASKS_DDL = (
+    "CREATE TABLE IF NOT EXISTS transcript_tasks ("
+    "video_id TEXT PRIMARY KEY, languages TEXT NOT NULL,"
+    " status TEXT NOT NULL DEFAULT 'queued', claimed_by TEXT, claimed_at {ts},"
+    " attempts INTEGER NOT NULL DEFAULT 0, error TEXT,"
+    " created_at {ts} NOT NULL DEFAULT CURRENT_TIMESTAMP,"
+    " updated_at {ts} NOT NULL DEFAULT CURRENT_TIMESTAMP)"
+)
 MIGRATIONS: list[tuple[int, tuple[str, ...], tuple[str, ...]]] = [
     (
         2,
         ("ALTER TABLE results ADD COLUMN warnings_json TEXT",),
         ("ALTER TABLE results ADD COLUMN IF NOT EXISTS warnings_json TEXT",),
+    ),
+    (
+        5,
+        (_TRANSCRIPT_TASKS_DDL.format(ts="TIMESTAMP"),),
+        (_TRANSCRIPT_TASKS_DDL.format(ts="TIMESTAMPTZ"),),
     ),
 ]
 _SCHEMA_VERSION_DDL = (

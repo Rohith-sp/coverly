@@ -256,6 +256,8 @@ class _Run:
         self.quota = 0
         self.tokens = 0
         self.blocked: set[str] = set()  # video ids whose transcript YouTube blocked this job
+        self.remote_ok = 0  # transcripts supplied by the home worker
+        self.remote_timeouts = 0  # waits for the home worker that timed out
         self.progress = 0
         self.message = ""
         self._t0 = time.monotonic()
@@ -640,6 +642,7 @@ async def _fetch_transcripts(
     meta_quality = score.quality_scores(meta_videos)
     langs = transcripts.languages_for(language)
     sem = asyncio.Semaphore(transcripts.CONCURRENCY)
+    remote0 = transcripts.remote_stats()
     attempted: set[str] = set(have.keys())
     in_flight: dict[asyncio.Task[Transcript], str] = {}
     pending: list[Transcript] = []
@@ -699,6 +702,9 @@ async def _fetch_transcripts(
     finally:
         for task in in_flight:
             task.cancel()
+        remote1 = transcripts.remote_stats()
+        run.remote_ok += remote1[0] - remote0[0]
+        run.remote_timeouts += remote1[1] - remote0[1]
     return have
 
 
@@ -940,6 +946,21 @@ async def _pipeline(
         run, plan, topics, segments + title_segs, tags, quality, videos, cfg, title_tags
     )
     run.message = ("Done. " + "; ".join(notes)) if notes else "Done"
+    if run.remote_ok or run.remote_timeouts:
+        log.info(
+            "job_id=%s stage=transcript remote_ok=%d remote_timeouts=%d",
+            run.job_id,
+            run.remote_ok,
+            run.remote_timeouts,
+        )
+        if run.remote_timeouts:
+            warning = (
+                f"{run.remote_timeouts} transcripts timed out waiting for the home transcript "
+                f"worker ({run.remote_ok} arrived); coverage is reduced."
+            )
+        else:
+            warning = f"{run.remote_ok} transcripts were fetched by the home transcript worker."
+        result = result.model_copy(update={"warnings": [*result.warnings, warning]})
     if run.blocked:
         warning = (
             f"{len(run.blocked)} transcripts were blocked by YouTube from the server IP; "
