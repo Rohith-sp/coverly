@@ -1,6 +1,7 @@
 """FastAPI app: security middleware, CORS, lifecycle, router registration."""
 
 import asyncio
+import ipaddress
 import logging
 import math
 import re
@@ -18,6 +19,7 @@ from starlette.datastructures import MutableHeaders
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+import auth
 import db
 import reminders
 import worker
@@ -180,8 +182,69 @@ def _rate_limit_rule(method: str, path: str) -> tuple[str, int] | None:
     return None
 
 
+def _parse_ip(raw: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    try:
+        return ipaddress.ip_address(raw.strip())
+    except ValueError:
+        return None
+
+
+def resolve_client_ip(peer: str | None, xff: str | None) -> str:
+    """Client IP: the direct peer, or (if the peer is a trusted proxy) the rightmost
+    untrusted hop in `X-Forwarded-For`. Spoofed left-hand entries are ignored."""
+    nets = get_settings().trusted_proxy_networks
+    peer_ip = _parse_ip(peer) if peer else None
+    if peer_ip is None:
+        return peer or "unknown"
+    if not nets or not any(peer_ip in n for n in nets) or not xff:
+        return str(peer_ip)
+    for hop in reversed(xff.split(",")):
+        ip = _parse_ip(hop)
+        if ip is None:
+            return str(peer_ip)  # malformed chain: do not trust it
+        if not any(ip in n for n in nets):
+            return str(ip)
+    return str(peer_ip)
+
+
+def _scope_client_ip(scope: Scope) -> str:
+    client = scope.get("client")
+    peer = str(client[0]) if client else None
+    xff: str | None = None
+    for key, value in scope.get("headers", ()):
+        if key.lower() == b"x-forwarded-for":
+            xff = value.decode("latin-1")
+            break
+    return resolve_client_ip(peer, xff)
+
+
+async def _verified_user_id(scope: Scope) -> str | None:
+    """User id from a verified Bearer token (None if absent or invalid)."""
+    if not get_settings().auth_enabled or not any(
+        k.lower() == b"authorization" for k, _ in scope.get("headers", ())
+    ):
+        return None
+    try:
+        user = await auth.get_current_user(Request(scope))
+    except HTTPException:
+        return None
+    return user.user_id if user else None
+
+
+def client_key(request: Request) -> str:
+    """Rate-limit identity: verified user id when authenticated, else client IP.
+
+    Call after auth ran (it reads `request.state.user_id` set by `get_current_user`);
+    falls back to the proxy-aware client IP.
+    """
+    user_id = getattr(request.state, "user_id", None)
+    if isinstance(user_id, str) and user_id:
+        return f"user:{user_id}"
+    return f"ip:{_scope_client_ip(request.scope)}"
+
+
 class RateLimitMiddleware:
-    """Enforce per-IP RPM limits on write and run endpoints."""
+    """Enforce per-identity RPM limits on write and run endpoints."""
 
     def __init__(self, app: ASGIApp) -> None:
         self.app = app
@@ -196,9 +259,9 @@ class RateLimitMiddleware:
         rule = _rate_limit_rule(method, path)
         if rule is not None:
             bucket, limit = rule
-            client = scope.get("client")
-            ip = str(client[0]) if client else "unknown"
-            retry_after = _rate_limiter.check(bucket, ip, limit)
+            uid = await _verified_user_id(scope)
+            ident = f"user:{uid}" if uid else f"ip:{_scope_client_ip(scope)}"
+            retry_after = _rate_limiter.check(bucket, ident, limit)
             if retry_after is not None:
                 resp = JSONResponse(
                     {"detail": "Rate limit exceeded"},
@@ -289,12 +352,15 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
 
 
 _settings = get_settings()
+_problems = _settings.startup_problems()
+if _problems:
+    raise RuntimeError("Invalid configuration: " + "; ".join(_problems))
 app = FastAPI(
     title="Coverly API",
     lifespan=lifespan,
-    docs_url="/docs" if _settings.enable_docs else None,
-    redoc_url="/redoc" if _settings.enable_docs else None,
-    openapi_url="/openapi.json" if _settings.enable_docs else None,
+    docs_url="/docs" if _settings.docs_enabled else None,
+    redoc_url="/redoc" if _settings.docs_enabled else None,
+    openapi_url="/openapi.json" if _settings.docs_enabled else None,
 )
 
 
