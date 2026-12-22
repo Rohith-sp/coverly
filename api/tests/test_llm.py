@@ -247,7 +247,9 @@ async def test_json_validate_failed_twice_is_validation_error() -> None:
 async def test_request_error_carries_tokens() -> None:
     seen: list[httpx.Request] = []
     with pytest.raises(llm.LLMRequestError) as err:
-        await call(sequence([ok("bad", 13), httpx.Response(401, text="no")], seen))
+        await call(
+            sequence([ok("bad", 13), httpx.Response(401, text="no"), httpx.Response(401)], seen)
+        )
     assert err.value.status == 401 and err.value.tokens == 13
 
 
@@ -255,7 +257,7 @@ async def test_request_error_carries_tokens() -> None:
 async def test_request_error_sanitizes_upstream_body() -> None:
     seen: list[httpx.Request] = []
     with pytest.raises(llm.LLMRequestError) as err:
-        await call(sequence([httpx.Response(403, text="SECRET_UPSTREAM_BODY")], seen))
+        await call(sequence([httpx.Response(403, text="SECRET_UPSTREAM_BODY")] * 2, seen))
     assert err.value.status == 403
     assert "SECRET_UPSTREAM_BODY" not in str(err.value)
 
@@ -311,3 +313,138 @@ async def test_proactive_tpm_header_rotates_key_before_429(llm_env: list[float])
         "Bearer key-b",
     ]
     assert llm_env == []
+
+
+def by_host(routes: dict[str, list[httpx.Response]], seen: list[httpx.Request]) -> Handler:
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return routes[request.url.host].pop(0)
+
+    return handler
+
+
+@pytest.fixture
+def chain_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LLM_PROVIDERS", "groq,gemini,openrouter")
+    monkeypatch.setenv("GEMINI_API_KEYS", "g-key")
+    monkeypatch.setenv("GEMINI_MODEL_SMALL", "gem-small")
+    monkeypatch.setenv("GEMINI_MODEL_LARGE", "gem-large")
+    monkeypatch.setenv("OPENROUTER_API_KEYS", "or-key")
+    monkeypatch.setenv("OPENROUTER_MODEL_SMALL", "or-small:free")
+    monkeypatch.setenv("OPENROUTER_MODEL_LARGE", "or-large:free")
+    monkeypatch.setenv("LLM_PROVIDERS_LARGE", "gemini,groq")
+    get_settings.cache_clear()
+
+
+@pytest.mark.anyio
+async def test_falls_back_on_429_without_sleeping(chain_env: None, llm_env: list[float]) -> None:
+    seen: list[httpx.Request] = []
+    routes = {
+        "api.groq.com": [httpx.Response(429, headers={"Retry-After": "30"})] * 2,
+        "generativelanguage.googleapis.com": [ok('{"value": 8}', 5)],
+    }
+    result, tokens = await call(by_host(routes, seen), "small")
+    assert result.value == 8 and tokens == 5
+    assert [r.url.host for r in seen] == [
+        "api.groq.com",
+        "api.groq.com",
+        "generativelanguage.googleapis.com",
+    ]
+    assert str(seen[-1].url).endswith("/v1beta/openai/chat/completions")
+    assert json.loads(seen[-1].content)["model"] == "gem-small"
+    assert llm_env == []
+    # Groq is cooled down: the next call goes straight to gemini.
+    seen2: list[httpx.Request] = []
+    await call(by_host({"generativelanguage.googleapis.com": [ok('{"value": 1}')]}, seen2))
+    assert [r.url.host for r in seen2] == ["generativelanguage.googleapis.com"]
+
+
+@pytest.mark.anyio
+async def test_falls_back_on_5xx_to_openrouter_headers(chain_env: None) -> None:
+    seen: list[httpx.Request] = []
+    routes = {
+        "api.groq.com": [httpx.Response(503)] * 3,
+        "generativelanguage.googleapis.com": [httpx.Response(500)] * 3,
+        "openrouter.ai": [ok('{"value": 4}')],
+    }
+    result, _ = await call(by_host(routes, seen), "small")
+    assert result.value == 4 and len(seen) == 7
+    assert seen[-1].headers["X-Title"] == "Coverly" and "HTTP-Referer" in seen[-1].headers
+    assert seen[-1].headers["Authorization"] == "Bearer or-key"
+    assert "X-Title" not in seen[0].headers
+
+
+@pytest.mark.anyio
+async def test_large_tier_uses_its_own_order(chain_env: None) -> None:
+    seen: list[httpx.Request] = []
+    await call(by_host({"generativelanguage.googleapis.com": [ok('{"value": 1}')]}, seen), "large")
+    assert json.loads(seen[0].content)["model"] == "gem-large"
+
+
+@pytest.mark.anyio
+async def test_all_providers_fail_raises_last(chain_env: None) -> None:
+    routes = {
+        "api.groq.com": [httpx.Response(503)] * 3,
+        "generativelanguage.googleapis.com": [httpx.Response(503)] * 3,
+        "openrouter.ai": [httpx.Response(502)] * 3,
+    }
+    with pytest.raises(llm.LLMRequestError) as err:
+        await call(by_host(routes, []), "small")
+    assert err.value.status == 502
+
+
+@pytest.mark.anyio
+async def test_provider_without_model_is_skipped(
+    chain_env: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("LLM_MODEL_SMALL", "")  # groq has no small model
+    get_settings.cache_clear()
+    seen: list[httpx.Request] = []
+    await call(by_host({"generativelanguage.googleapis.com": [ok('{"value": 1}')]}, seen))
+    assert [r.url.host for r in seen] == ["generativelanguage.googleapis.com"]
+
+
+@pytest.mark.anyio
+async def test_legacy_config_is_groq_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("LLM_PROVIDERS", raising=False)
+    get_settings.cache_clear()
+    providers = get_settings().llm_providers_for("small")
+    assert [p.name for p in providers] == ["groq"]
+    assert providers[0].keys == ("key-a", "key-b")
+    assert providers[0].model_small == "model-small" and providers[0].model_large == "model-large"
+    assert providers[0].base_url == "https://api.groq.com/openai/v1"
+    seen: list[httpx.Request] = []
+    await call(sequence([ok('{"value": 1}')], seen))
+    assert str(seen[0].url) == "https://api.groq.com/openai/v1/chat/completions"
+
+
+@pytest.mark.anyio
+async def test_auth_error_drops_key_for_process(llm_env: list[float]) -> None:
+    seen: list[httpx.Request] = []
+    responses = [httpx.Response(401), ok('{"value": 1}')]
+    result, _ = await call(sequence(responses, seen))
+    assert result.value == 1
+    assert [r.headers["Authorization"] for r in seen] == ["Bearer key-a", "Bearer key-b"]
+    seen2: list[httpx.Request] = []
+    seen3: list[httpx.Request] = []
+    await call(sequence([ok('{"value": 2}')], seen2))
+    await call(sequence([ok('{"value": 3}')], seen3))
+    assert [r.headers["Authorization"] for r in seen2 + seen3] == ["Bearer key-b"] * 2
+
+
+@pytest.mark.anyio
+async def test_all_keys_rejected_falls_through(chain_env: None) -> None:
+    seen: list[httpx.Request] = []
+    routes = {
+        "api.groq.com": [httpx.Response(403), httpx.Response(401)],
+        "generativelanguage.googleapis.com": [ok('{"value": 6}')],
+    }
+    result, _ = await call(by_host(routes, seen))
+    assert result.value == 6 and len(seen) == 3
+
+
+@pytest.mark.anyio
+async def test_all_keys_rejected_single_provider_raises() -> None:
+    with pytest.raises(llm.LLMRequestError) as err:
+        await call(sequence([httpx.Response(401), httpx.Response(401)], []))
+    assert err.value.status == 401

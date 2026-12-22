@@ -91,6 +91,9 @@ GROQ_API_KEY_1=
 GROQ_API_KEY_2=
 LLM_MODEL_LARGE=
 LLM_MODEL_SMALL=
+# optional provider chain (default: groq only, via the vars above)
+LLM_PROVIDERS=groq,gemini,openrouter        # + _SMALL / _LARGE variants for per-tier order
+# per provider NAME: NAME_BASE_URL, NAME_API_KEYS (comma list), NAME_MODEL_SMALL/LARGE, NAME_RPM
 DB_URL=sqlite:///./coverly.db
 MAX_TOPICS=40
 SEARCH_RESULTS_PER_TOPIC=10
