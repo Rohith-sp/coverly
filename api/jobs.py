@@ -255,6 +255,7 @@ class _Run:
         self.job_id = job_id
         self.quota = 0
         self.tokens = 0
+        self.blocked: set[str] = set()  # video ids whose transcript YouTube blocked this job
         self.progress = 0
         self.message = ""
         self._t0 = time.monotonic()
@@ -683,7 +684,10 @@ async def _fetch_transcripts(
                     )
                     tr = Transcript(video_id=vid, language=None, source="none", lines=[])
                 have[vid] = tr
-                pending.append(tr)
+                if tr.blocked:
+                    run.blocked.add(vid)  # blocked != "no transcript": do not cache as such
+                else:
+                    pending.append(tr)
                 done += 1
             top_up()
             if len(pending) >= _TRANSCRIPT_BATCH_SIZE:
@@ -936,6 +940,13 @@ async def _pipeline(
         run, plan, topics, segments + title_segs, tags, quality, videos, cfg, title_tags
     )
     run.message = ("Done. " + "; ".join(notes)) if notes else "Done"
+    if run.blocked:
+        warning = (
+            f"{len(run.blocked)} transcripts were blocked by YouTube from the server IP; "
+            "coverage is reduced."
+        )
+        log.warning("job_id=%s stage=transcript warning=%s", run.job_id, warning)
+        result = result.model_copy(update={"warnings": [*result.warnings, warning]})
     return result
 
 
@@ -966,16 +977,19 @@ def _db_save_result_and_finish(
 ) -> None:
     def _op(conn: db.Connection) -> None:
         conn.execute(
-            "INSERT INTO results (plan_id, items_json, uncovered_json, total_minutes, created_at)"
-            " VALUES (?,?,?,?,CURRENT_TIMESTAMP)"
+            "INSERT INTO results (plan_id, items_json, uncovered_json, total_minutes,"
+            " warnings_json, created_at)"
+            " VALUES (?,?,?,?,?,CURRENT_TIMESTAMP)"
             " ON CONFLICT (plan_id) DO UPDATE SET"
             " items_json=excluded.items_json, uncovered_json=excluded.uncovered_json,"
-            " total_minutes=excluded.total_minutes, created_at=CURRENT_TIMESTAMP",
+            " total_minutes=excluded.total_minutes, warnings_json=excluded.warnings_json,"
+            " created_at=CURRENT_TIMESTAMP",
             (
                 plan_id,
                 json.dumps([i.model_dump() for i in result.items]),
                 json.dumps([u.model_dump() for u in result.uncovered]),
                 result.total_minutes,
+                json.dumps(result.warnings),
             ),
         )
         conn.execute(

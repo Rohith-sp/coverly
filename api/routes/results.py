@@ -24,6 +24,7 @@ def get_result(
 ) -> ResultOut:
     r = conn.execute(
         "SELECT p.id AS plan_exists, p.user_id, r.items_json, r.uncovered_json, r.total_minutes,"
+        " r.warnings_json,"
         " (SELECT COUNT(*) FROM topics t WHERE t.plan_id = p.id) AS total_topics"
         " FROM plans p"
         " LEFT JOIN results r ON r.plan_id = p.id"
@@ -52,4 +53,5 @@ def get_result(
         progress=list(progress.values()),
         summary=study.summarize(items, progress, cal.ratio),
         calibration=cal,
+        warnings=json.loads(r["warnings_json"]) if r["warnings_json"] else [],
     )

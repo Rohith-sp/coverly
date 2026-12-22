@@ -448,3 +448,28 @@ async def test_all_keys_rejected_single_provider_raises() -> None:
     with pytest.raises(llm.LLMRequestError) as err:
         await call(sequence([httpx.Response(401), httpx.Response(401)], []))
     assert err.value.status == 401
+
+
+@pytest.mark.anyio
+async def test_400_response_format_retried_without_and_remembered() -> None:
+    seen: list[httpx.Request] = []
+    rejected = httpx.Response(
+        400, json={"error": {"message": "response_format json_object is not supported"}}
+    )
+    handler = sequence([rejected, ok('{"value": 1}'), ok('{"value": 2}')], seen)
+    r1, _ = await call(handler)
+    r2, _ = await call(handler)
+    assert (r1.value, r2.value) == (1, 2)
+    bodies = [json.loads(r.content) for r in seen]
+    assert "response_format" in bodies[0]
+    assert "response_format" not in bodies[1]
+    assert "response_format" not in bodies[2]  # remembered: no probe on the next call
+    assert len(seen) == 3
+
+
+@pytest.mark.anyio
+async def test_400_unrelated_not_retried_without_response_format() -> None:
+    seen: list[httpx.Request] = []
+    with pytest.raises(llm.LLMRequestError):
+        await call(sequence([httpx.Response(400, text="context too long")], seen))
+    assert len(seen) == 1
