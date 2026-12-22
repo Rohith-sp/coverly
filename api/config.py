@@ -1,9 +1,13 @@
 """Typed settings loaded from `api/.env` (see docs/CLAUDE.md §4)."""
 
+import os
+import re
+from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
+from dotenv import dotenv_values
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -11,6 +15,40 @@ API_DIR = Path(__file__).resolve().parent
 _SQLITE_PREFIX = "sqlite:///"
 _PG_PREFIXES = ("postgresql://", "postgres://")
 _LOCAL_PG_HOSTS = {"localhost", "127.0.0.1", "::1"}
+
+
+DEFAULT_LLM_BASE_URLS = {
+    "groq": "https://api.groq.com/openai/v1",
+    "gemini": "https://generativelanguage.googleapis.com/v1beta/openai",
+    "openrouter": "https://openrouter.ai/api/v1",
+}
+_PROVIDER_NAME = re.compile(r"^[a-z][a-z0-9_]*$")
+
+
+@dataclass(frozen=True)
+class LLMProvider:
+    """One OpenAI-compatible chat provider resolved from env (docs/PRODUCTION_PLAN.md §2.1)."""
+
+    name: str
+    base_url: str
+    keys: tuple[str, ...]
+    model_small: str
+    model_large: str
+    rpm: float
+
+
+@lru_cache
+def _dotenv() -> dict[str, str]:
+    return {k: v for k, v in dotenv_values(API_DIR / ".env").items() if v is not None}
+
+
+def _env(name: str) -> str:
+    """Process env first, then `api/.env` (provider vars are dynamic, so not Settings fields)."""
+    return (os.environ.get(name) or _dotenv().get(name) or "").strip()
+
+
+def _split(raw: str) -> list[str]:
+    return [p.strip() for p in raw.split(",") if p.strip()]
 
 
 class Settings(BaseSettings):
@@ -21,6 +59,9 @@ class Settings(BaseSettings):
     groq_api_key_2: str = ""
     llm_model_large: str = ""
     llm_model_small: str = ""
+    llm_providers: str = ""
+    llm_providers_small: str = ""
+    llm_providers_large: str = ""
     db_url: str = "sqlite:///./coverly.db"
     max_topics: int = Field(default=40, ge=1, le=40)
     daily_quota_limit: int = Field(default=10000, ge=0)
@@ -99,6 +140,42 @@ class Settings(BaseSettings):
     def groq_api_keys(self) -> list[str]:
         """Non-empty Groq keys, in rotation order."""
         return [k for k in (self.groq_api_key_1, self.groq_api_key_2) if k]
+
+    def llm_providers_for(self, tier: str) -> list[LLMProvider]:
+        """Ordered providers for `tier` ("small" tagging / "large" parsing).
+
+        Order comes from `LLM_PROVIDERS_<TIER>`, else `LLM_PROVIDERS`, else just `groq`. Per
+        provider NAME: `NAME_BASE_URL`, `NAME_API_KEYS`, `NAME_MODEL_SMALL/LARGE`, `NAME_RPM`.
+        `groq` falls back to the legacy `GROQ_API_KEY_1/2` and `LLM_MODEL_LARGE/SMALL`.
+        """
+        tier_order = self.llm_providers_large if tier == "large" else self.llm_providers_small
+        names = _split((tier_order or self.llm_providers or "groq").lower())
+        out: list[LLMProvider] = []
+        for name in dict.fromkeys(names):
+            if not _PROVIDER_NAME.match(name):
+                continue
+            up = name.upper()
+            legacy = name == "groq"
+            keys = _split(_env(f"{up}_API_KEYS")) or (self.groq_api_keys if legacy else [])
+            try:
+                rpm = float(_env(f"{up}_RPM") or (30 if legacy else 10))
+            except ValueError:
+                rpm = 30.0 if legacy else 10.0
+            out.append(
+                LLMProvider(
+                    name=name,
+                    base_url=(_env(f"{up}_BASE_URL") or DEFAULT_LLM_BASE_URLS.get(name, "")).rstrip(
+                        "/"
+                    ),
+                    keys=tuple(keys),
+                    model_small=_env(f"{up}_MODEL_SMALL")
+                    or (self.llm_model_small if legacy else ""),
+                    model_large=_env(f"{up}_MODEL_LARGE")
+                    or (self.llm_model_large if legacy else ""),
+                    rpm=max(rpm, 0.1),
+                )
+            )
+        return out
 
     @property
     def is_postgres(self) -> bool:
